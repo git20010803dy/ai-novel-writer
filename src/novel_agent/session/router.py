@@ -1,0 +1,228 @@
+"""会话管理器 - Session的核心编排"""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Protocol
+
+from novel_agent.models.provider import BaseProvider, ChatMessage
+from novel_agent.session.models import Session, SessionContext, SessionMode, Message, ExtractedItem
+from novel_agent.session.enricher import ExtractionResult
+from novel_agent.session.enricher import ContentExtractor, EnrichmentExtractor
+
+
+@dataclass
+class ProcessResult:
+    """处理结果"""
+    response: str  # 给用户的回复
+    pending_items: list[ExtractedItem]  # 待确认项
+    is_complete: bool  # 会话是否完成
+    saved_items: list[dict]  # 已保存的项
+
+
+class SessionOrchestrator:
+    """
+    会话编排器 - Session的核心逻辑
+
+    设计原则：
+    1. 不持有状态，状态在Session对象中
+    2. 通过ContentExtractor协议支持不同提取策略
+    3. 自动记录日志
+    4. 支持多轮对话
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        book: "Book",
+        provider: BaseProvider,
+        extractor: Optional[ContentExtractor] = None,
+    ):
+        self.session = session
+        self.book = book
+        self.provider = provider
+        self.extractor = extractor or EnrichmentExtractor(provider, book)
+
+    def process(self, user_input: str) -> ProcessResult:
+        """
+        处理用户输入
+
+        流程：
+        1. 保存用户消息
+        2. 提取信息
+        3. 返回响应
+        4. 记录日志（由provider自动记录）
+        """
+
+        # 1. 添加用户消息
+        self.session.add_message(role="user", content=user_input)
+
+        # 2. 调用提取器
+        history = self.session.get_history()[:-1]  # 不包含刚才添加的消息
+        result = self.extractor.extract(user_input, self.session.context, history)
+
+        # 3. 添加助手消息
+        self.session.add_message(
+            role="assistant",
+            content=result.response,
+            extracted_items=[i.to_dict() for i in result.items],
+        )
+
+        # 4. 更新上下文
+        if result.context_update:
+            for key, value in result.context_update.items():
+                if hasattr(self.session.context, key):
+                    attr = getattr(self.session.context, key)
+                    if isinstance(attr, list) and isinstance(value, list):
+                        attr.extend(value)
+                    else:
+                        setattr(self.session.context, key, value)
+
+        # 5. 保存会话
+        self.session.save(Path(self.book.path))
+
+        return ProcessResult(
+            response=result.response,
+            pending_items=[i for i in result.items if i.status.value == "pending"],
+            is_complete=False,
+            saved_items=[],
+        )
+
+    def confirm(self, item_ids: list[str]) -> ProcessResult:
+        """
+        确认指定的提取项
+
+        Args:
+            item_ids: 要确认的item ID列表
+
+        Returns:
+            ProcessResult
+        """
+        confirmed = []
+        rejected = []
+
+        for item_id in item_ids:
+            item = self.session.context.confirm_item(item_id)
+            if item:
+                # 应用到书中
+                if self.extractor.confirm(item, self.session.context):
+                    confirmed.append(item.to_dict())
+
+        # 更新上下文
+        self.session.context.clear_resolved()
+
+        # 重新保存
+        self.session.save(Path(self.book.path))
+
+        return ProcessResult(
+            response=f"已确认 {len(confirmed)} 项更新。",
+            pending_items=self.session.context.get_pending(),
+            is_complete=len(self.session.context.get_pending()) == 0,
+            saved_items=confirmed,
+        )
+
+    def confirm_all(self) -> ProcessResult:
+        """确认所有待确认项"""
+        pending = self.session.context.get_pending()
+        return self.confirm([i.id for i in pending])
+
+    def reject(self, item_id: str) -> ProcessResult:
+        """拒绝某项"""
+        item = self.session.context.reject_item(item_id)
+
+        self.session.save(Path(self.book.path))
+
+        return ProcessResult(
+            response="已拒绝该项。",
+            pending_items=self.session.context.get_pending(),
+            is_complete=False,
+            saved_items=[],
+        )
+
+    def get_status(self) -> dict:
+        """获取会话状态"""
+        return {
+            "session_id": self.session.id,
+            "mode": self.session.mode.value,
+            "state": self.session.state,
+            "pending_count": len(self.session.context.get_pending()),
+            "message_count": len(self.session.messages),
+            "model": self.session.model,
+            "temperature": self.session.temperature,
+        }
+
+
+class SessionManager:
+    """
+    会话管理器 - 管理所有会话的生命周期
+
+    负责：
+    1. 创建/加载/保存Session
+    2. 创建SessionOrchestrator
+    3. 列出会话
+    """
+
+    def __init__(self, book: "Book", provider: BaseProvider):
+        self.book = book
+        self.provider = provider
+        self._orchestrators: dict[str, SessionOrchestrator] = {}
+
+    def create_session(
+        self,
+        mode: SessionMode = SessionMode.ENRICH,
+        model: str = "",
+        temperature: float = 0.7,
+        title: str = "",
+    ) -> Session:
+        """创建新会话"""
+        session = Session(
+            book_id=self.book.id,
+            mode=mode,
+            model=model or self.provider.model_name,
+            temperature=temperature,
+            title=title or f"会话 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+            context=SessionContext(mode=mode),
+        )
+
+        session.save(Path(self.book.path))
+
+        self._orchestrators[session.id] = SessionOrchestrator(
+            session=session,
+            book=self.book,
+            provider=self.provider,
+        )
+
+        return session
+
+    def get_orchestrator(self, session_id: str) -> Optional[SessionOrchestrator]:
+        """获取编排器"""
+        if session_id in self._orchestrators:
+            return self._orchestrators[session_id]
+
+        # 尝试加载
+        try:
+            session = Session.load(Path(self.book.path), session_id)
+            self._orchestrators[session_id] = SessionOrchestrator(
+                session=session,
+                book=self.book,
+                provider=self.provider,
+            )
+            return self._orchestrators[session_id]
+        except FileNotFoundError:
+            return None
+
+    def list_sessions(self) -> list[dict]:
+        """列出所有会话"""
+        return Session.list_sessions(Path(self.book.path))
+
+    def delete_session(self, session_id: str):
+        """删除会话"""
+        import shutil
+        sessions_dir = Path(self.book.path) / "sessions"
+        session_file = sessions_dir / f"session_{session_id}.yaml"
+        if session_file.exists():
+            session_file.unlink()
+        if session_id in self._orchestrators:
+            del self._orchestrators[session_id]
+
+
+from datetime import datetime
