@@ -223,77 +223,81 @@ class RoleplayExtractor(ContentExtractor):
         """
         压缩历史对话，提取关键事件写入分支 md
 
-        参考 SillyTavern CharMemory 压缩提示词：
-        - 从全部 session_history 中提取关键事件
-        - 格式：[角色, 他人 — 简短描述] + 详细描述（过去时、第三人称）
-        - 只提取"角色会在几周后主动提起"的事件
-        - 最多生成5条
+        参考：
+        - SillyTavern CharMemory：Topic Tag + 叙事性描述
+        - Mem0：ADD/UPDATE/DELETE/NONE 操作 + 重要性评分
+        - 人类记忆特性：情感标记、遗忘曲线、关联记忆
+
+        流程：
+        1. 从用户消息中提取角色相关的关键事件（Mem0 规则：只从用户消息提取）
+        2. 对比已有记忆，输出操作：ADD 新事件 / UPDATE 补充已有事件
+        3. 标注重要性等级：emotion_high > emotion_medium > emotion_low
+        4. 写入分支文件
 
         Args:
             char_name: 角色名
             session_history: 全部对话历史（即将被清空的）
 
         Returns:
-            "COMPRESSED: N" 表示写入了 N 条记忆，"NO_MEMORY" 表示无重要事件
+            "COMPRESSED: N" 表示新增了 N 条记忆
         """
         if not session_history:
             return "NO_MEMORY"
 
-        # 构建历史文本
+        # 构建对话文本，区分用户消息和角色消息
         history_lines = []
         for msg in session_history:
             role = msg.get("role", "")
             content = msg.get("content", "")
             if role == "user":
-                history_lines.append(f"用户：{content}")
+                history_lines.append(f"【用户】：{content}")
             else:
                 char_name_in_msg = msg.get("char_name", char_name)
-                history_lines.append(f"{char_name_in_msg}：{content}")
+                history_lines.append(f"【{char_name_in_msg}】：{content}")
 
         history_text = "\n".join(history_lines)
 
-        # 已有记忆（用于避免重复提取）
+        # 已有记忆
         existing_memories = self.branch_manager.get_all_memories(char_name)
         if existing_memories:
-            memory_context = f"""===== START EXTRACTED MEMORIES =====
+            memory_context = f"""===== 已有记忆（对比参考，不要重复）=====
 {existing_memories}
-===== END EXTRACTED MEMORIES ====="""
+===== 已有记忆结束 ====="""
         else:
             memory_context = "（该角色暂无历史记忆）"
 
-        # 角色信息（边界约束，防止重复提取角色特征）
+        # 角色信息
         cc = self.book.get_character(char_name)
         char_card_context = ""
         if cc:
-            char_card_context = f"""===== CHARACTER CARD BOUNDARY =====
+            char_card_context = f"""===== 角色卡（基本信息，不要重复提取）=====
 角色名：{cc.name}
 角色设定：{cc.role}。{cc.personality}
 说话方式：{cc.speech_style or '无特殊要求'}
-===== END CHARACTER CARD BOUNDARY ====="""
+===== 角色卡结束 ====="""
 
-        # 压缩提取提示词（参考人类记忆特性重写）
-        # 核心原则：
-        # - 情感标记：情绪强烈的事记得更久
-        # - 重要事件 > 日常琐事
-        # - 关联记忆：与已有记忆关联的事件优先
-        # - 遗忘曲线：快速忘记细节，保留核心叙事
-        # - 重建记忆：记忆是对事件的叙事性重建
+        # 压缩提取提示词
         extract_prompt = f"""# 角色记忆压缩任务
 
-## 人类记忆原理
+## 任务
 
-人类记忆不是录像带，而是**叙事性重建**：
-- 细节会丢失，核心会保留
-- 情感越强烈，记得越久（"那天他说的那句话，我一直记得"）
-- 和已有记忆关联的事件，记得更牢
-- 日常寒暄很快遗忘，重要转变会被提起
+从对话历史中提取角色 **{char_name}** 的重要事件，与已有记忆对比后，输出需要更新的记忆。
 
-## 你的任务
+## 核心原则
 
-从对话历史中，提取角色 **{char_name}** 会**长期记住**的事件。
+1. **Mem0 规则：只从用户消息中提取** — 角色说的话是"反应"，用户说的话才是"事件"
+2. **重要性评分** — 情感越强烈的事件越重要
+3. **去重** — 与已有记忆重复的不重复提取
 
-什么是"长期记住"？
-想象三个月后聊起这段经历，{char_name} 会主动提起什么？
+## 重要性等级
+
+| 等级 | 描述 | 示例 |
+|------|------|------|
+| emotion_high | 强烈的情感体验，会长期记住 | 告白、离别、冲突、被感动、被刺痛 |
+| emotion_medium | 关系变化、重要的承诺或决定 | 答应做某事、关系变亲近、收到礼物 |
+| emotion_low | 一般事件，可记可不记 | 日常寒暄、天气讨论 |
+
+---
 
 {char_card_context}
 
@@ -301,72 +305,61 @@ class RoleplayExtractor(ContentExtractor):
 
 ---
 
-## 对话历史（待压缩）
+## 对话历史
+
 {history_text}
-
----
-
-## 提取原则
-
-**应该记住的**（提取）：
-1. **关系变化** — 认识了新朋友、关系变亲近/疏远、发生争执
-2. **重要行为/承诺** — 答应的事、送给别人东西、做了某个重要决定
-3. **情感转折** — 第一次心动、某件事让她/他感动、被某句话刺痛
-4. **环境/情境变化** — 离开家乡、换了新环境、经历某个重要场景
-5. **他人透露的信息** — 别人告诉的秘密、别人提到的重要事实
-
-**会遗忘的**（不提取）：
-1. 日常寒暄（"今天吃了什么"）
-2. 临时情绪（"今天心情不错"）
-3. 重复的话题（反复讨论但没有新结论）
-4. 角色基本特征（性格、外貌已在角色卡中）
-5. 纯描述场景而无事件（"她在看书"）
 
 ---
 
 ## 输出格式
 
-每条记忆包含两部分：
+对每条新记忆，输出：
 
-**第一行：Topic Tag**（用于检索和快速识别）
-```
-- [{char_name}, 他人 — 简短描述]
-```
+**[操作类型]** **[重要性等级]**
+- [角色, 他人 — 简短描述]
+  叙事性描述（过去时、第三人称，已发生的事实）
 
-**第二行：叙事性描述**（一句话，描述已发生的具体事实）
-```
-  已发生的事实描述（过去时、第三人称、"她/他做了某事"而非"她在做某事"）
-```
+**[操作类型]** 为以下之一：
+- **ADD**：新事件，追加到记忆中
+- **UPDATE**：对已有记忆的补充（如角色之前收到礼物，现在送出回礼）
+- **NO_CHANGE**：没有新增或更新
 
-### 格式示例
-
-好的记忆（叙事性，已发生）：
-```
-- [萨阿黛, 明远 — 在白桦林向她告白]
-  明远在白桦林向萨阿黛表达了自己的心意，萨阿黛接受了他的告白。
-- [萨阿黛, 明远 — 收到他送的雪莲书签]
-  萨阿黛将晒干的雪莲花茎做成书签，送给明远作为回礼。
-```
-
-不好的记忆（过程性/临时状态/太泛）：
-```
-- [萨阿黛, 明远 — 在聊天]
-  萨阿黛和明远聊了很多，关于诗和远方。（太泛，什么都没说清）
-- [萨阿黛 — 心情很好]
-  萨阿黛今天心情很好。（临时状态，会遗忘）
-```
+**注意**：
+- UPDATE 时，在"简短描述"行标注 `[UPDATE: 已有记忆的描述]`
+- 如果只是重复已有记忆的内容，输出 NO_CHANGE
+- 最多输出 5 条（优先 emotion_high）
+- 如果没有值得记住的事件，输出：NO_MEMORY
 
 ---
 
-## 重要约束
+## 示例
 
-1. **叙事性描述必须是"已发生的事实"**，不是正在进行的动作
-2. **Topic Tag 要具体**，不要"收到礼物"而要"收到他送的雪莲书签"
-3. **最多5条**，优先最重要的；少于3条就输出实际条数
-4. **不要重复**已有记忆中的事件
-5. **不要提取**角色卡中已有的基本设定
+### 场景：萨阿黛和明远在白桦林聊天，然后收到他送的礼物
 
-如果对话中没有值得长期记住的事件，回复：
+**已有记忆**：
+- [萨阿黛, 明远 — 收到雪莲书签]
+  明远在雪天校门口递给萨阿黛新诗集的样章。
+
+**对话历史**：
+【用户】：明远送给我一个新做的雪莲书签，我很喜欢
+【萨阿黛】：是吗？他用什么做的？
+【用户】：用晒干的雪莲花茎，他说是从高山采的
+【萨阿黛】：这真的很用心，我要回赠他点什么
+【用户】：你打算送什么？
+【萨阿黛】：我想用花茎做个书签送给他
+
+**输出**：
+**[ADD]** **[emotion_medium]**
+- [萨阿黛, 明远 — 收到他送的雪莲书签]
+  明远用晒干的雪莲花茎制作了书签送给萨阿黛，花是从高山上采的。
+
+**[ADD]** **[emotion_medium]**
+- [萨阿黛, 明远 — 决定回赠书签]
+  萨阿黛决定用花茎制作书签作为回礼。
+
+---
+
+如果对话中没有值得长期记住的事件，输出：
 NO_MEMORY
 
 只输出记忆内容，不要加任何解释。"""
@@ -375,26 +368,99 @@ NO_MEMORY
 
         try:
             result = self.provider.chat(messages, temperature=0.3)
+            content = result.content.strip()
 
-            if result.content.strip() == "NO_MEMORY":
+            if content == "NO_MEMORY":
                 return "NO_MEMORY"
 
-            memory_block = result.content.strip()
-            if memory_block.startswith("-"):
-                # 追加写入分支文件
-                memory_id = str(uuid.uuid4())[:8]
-                self.branch_manager.append_memory(
-                    char_name, memory_block, memory_id, skip_vector=True
-                )
+            # 解析输出：提取所有 [操作类型] [重要性等级] 的记忆块
+            memory_blocks = self._parse_compression_output(content, char_name)
+            if not memory_blocks:
+                return "NO_MEMORY"
 
-                # 统计写入了多少条（以 - 开头的行为计数）
-                count = len([l for l in memory_block.split("\n") if l.strip().startswith("-")])
-                return f"COMPRESSED: {count}"
+            # 写入分支文件
+            for block in memory_blocks:
+                if block.get("action") in ("ADD", "UPDATE"):
+                    memory_id = str(uuid.uuid4())[:8]
+                    self.branch_manager.append_memory(
+                        char_name, block["text"], memory_id, skip_vector=True
+                    )
+
+            return f"COMPRESSED: {len(memory_blocks)}"
 
         except Exception as e:
             print(f"记忆压缩失败: {e}")
 
         return "NO_MEMORY"
+
+    def _parse_compression_output(
+        self, output: str, char_name: str
+    ) -> list[dict]:
+        """
+        解析压缩输出，提取记忆块
+
+        支持的格式：
+        **[ADD]** **[emotion_high]**
+        - [角色, 他人 — 描述]
+          叙事性描述
+
+        **[UPDATE]** **[emotion_medium]**
+        - [角色, 他人 — 描述]
+          叙事性描述
+        """
+        import re
+
+        blocks = []
+        lines = output.split("\n")
+        i = 0
+        current_action = None
+        current_emotion = None
+        current_text = []
+
+        while i < len(lines):
+            line = lines[i].strip()
+
+            # 检测操作类型和重要性等级
+            action_match = re.match(r"\*\*(ADD|UPDATE|NO_CHANGE)\*\*.*?\*\*(emotion_\w+)\*\*", line, re.IGNORECASE)
+            if action_match:
+                # 保存之前的块
+                if current_action and current_text:
+                    text = "\n".join(current_text).strip()
+                    if text.startswith("-"):
+                        blocks.append({
+                            "action": current_action,
+                            "emotion": current_emotion,
+                            "text": text,
+                        })
+                current_action = action_match.group(1).upper()
+                current_emotion = action_match.group(2).lower()
+                current_text = []
+                i += 1
+                continue
+
+            # 检测记忆行
+            if line.startswith("- ["):
+                current_text.append(line)
+                i += 1
+                continue
+
+            # 继续当前块
+            if current_action and line:
+                current_text.append(line)
+
+            i += 1
+
+        # 保存最后一个块
+        if current_action and current_text:
+            text = "\n".join(current_text).strip()
+            if text.startswith("-"):
+                blocks.append({
+                    "action": current_action,
+                    "emotion": current_emotion,
+                    "text": text,
+                })
+
+        return blocks
 
     def set_selected_character(self, char_name: str):
         """设置当前选中角色"""
