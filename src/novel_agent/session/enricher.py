@@ -108,56 +108,31 @@ class EnrichmentExtractor(ContentExtractor):
 
     def _get_system_prompt(self) -> str:
         """获取系统提示"""
-        if hasattr(self, 'book') and self.book and self.book.path:
-            chars = self.book.list_characters()
-            if chars:
-                char_infos = []
-                for name in chars:
-                    cc = self.book.get_character(name)
-                    info = f"【{cc.name}】{cc.role}。{cc.personality}"
-                    if cc.appearance:
-                        info += f"。外貌：{cc.appearance[:80]}"
-                    if cc.background:
-                        info += f"。背景：{cc.background[:100]}"
-                    if cc.speech_style:
-                        info += f"。语言风格：{cc.speech_style}"
-                    char_infos.append(info)
-                return "# 角色设定\n\n" + "\n\n".join(char_infos)
-        return """# 小说设定提取器
+        return """你是文本解析器。从用户输入提取角色与世界信息，只输出JSON，不解释。
 
-你是小说创作的助手，负责从用户的输入中提取和丰富小说设定信息。
+格式：
+{
+  "characters": [{
+    "name": null, "role": null, "age": null, "gender": null, "personality": null,
+    "appearance": {"face_shape": null, "facial_features": null, "skin_tone": null, "body_type": null, "signature_details": []},
+    "background": null,
+    "speech_style": {"accent": null, "overall_style": null, "tone": null},
+    "vocabulary": [], "sentence_patterns": [], "dialogue_examples": [],
+    "relationships": [{"target": null, "type": null, "status": null, "history": null}],
+    "state": {"location": null, "mood": null, "goal": null, "recent_events": []},
+    "core_traits": [{"trait": null, "example": null}]
+  }],
+  "world": {
+    "locations": [{"id": null, "name": null, "description": {"environment": null, "atmosphere": null, "features": null}, "characters_present": []}],
+    "events": [{"id": null, "timestamp": null, "description": null, "participants": [], "outcome": null}]
+  }
+}
 
-## 你的任务
-
-1. **识别命名实体**：从用户输入中识别角色、地点、事件等
-2. **判断操作类型**：
-   - CREATE：新建一个角色/地点/事件
-   - UPDATE：更新已有角色/地点/事件的属性
-3. **处理模糊信息**：
-   - 如果某个属性不明确，标注"待确认"
-   - 在回复中给出建议值
-4. **关系识别**：识别角色之间的关系
-
-## 输出格式
-
-对于每个提取的实体，返回：
-```
-[ITEM]
-type: character/event/world_setting
-action: create/update
-name: 名称
-description: 用简洁的自然语言描述这个实体（角色外貌/性格/背景，或事件经过，或地点特点）
-reason: 为什么提取这个
-[/ITEM]
-```
-
-## 规则
-- description 用自然语言，不要分字段，写成一整段话即可
-- 只提取用户明确提到或强烈暗示的信息
-- 角色名优先使用用户提供的
-- 如果不确定，宁可忽略也不要编造
-- 如果信息完整且明确，标注为confirmed
-"""
+规则：
+- 只填文本中已有的信息，未提及的保留null或[]。
+- role可选：主角/配角/反派/路人；gender可选：男/女/非二元/未知。
+- 多个对象就增加数组元素。
+- 仅输出```json代码块，无其他文字。"""
 
     def _build_extraction_prompt(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> str:
         """构建提取提示"""
@@ -256,52 +231,89 @@ reason: 为什么提取这个
         return prompt
 
     def _parse_extraction_response(self, response: str, original_input: str) -> list:
-        """解析LLM响应"""
+        """解析LLM响应的JSON格式输出"""
         items = []
 
-        # 简单的正则解析 [ITEM]...[/ITEM] 块
-        item_pattern = re.compile(r'\[ITEM\](.*?)\[/ITEM\]', re.DOTALL)
-        for match in item_pattern.finditer(response):
-            block = match.group(1)
+        import json, re
+
+        # 提取 ```json ... ``` 块
+        json_match = re.search(r'```json\s*([\s\S]*?)\s*```', response)
+        if not json_match:
+            # 尝试直接找 { ... }
+            json_match = re.search(r'\{[\s\S]*\}', response)
+
+        if not json_match:
+            return []
+
+        try:
+            json_str = json_match.group(1).strip() if json_match.lastindex else json_match.group(0).strip()
+            data = json.loads(json_str)
+        except json.JSONDecodeError:
+            return []
+
+        # 解析角色
+        for char_data in data.get("characters", []):
+            if not char_data.get("name"):
+                continue
 
             item = ExtractedItem()
+            item.type = ItemType.CHARACTER
+            item.action = ItemAction.CREATE
+            item.name = char_data["name"]
+            item.status = ItemStatus.CONFIRMED
 
-            # 解析字段
-            type_match = re.search(r'type:\s*(\w+)', block)
-            if type_match:
-                try:
-                    item.type = ItemType(type_match.group(1))
-                except ValueError:
-                    # 忽略未知类型，跳过此项
-                    continue
-
-            action_match = re.search(r'action:\s*(\w+)', block)
-            if action_match:
-                item.action = ItemAction(action_match.group(1))
-
-            name_match = re.search(r'name:\s*(.+)', block)
-            if name_match:
-                item.name = name_match.group(1).strip()
-
-            # 解析description（自然语言描述，替代原来的data字段）
-            desc_match = re.search(r'description:\s*(.+)', block, re.DOTALL)
-            if desc_match:
-                item.data['description'] = desc_match.group(1).strip()
-
-            # 解析reason
-            reason_match = re.search(r'reason:\s*(.+)', block)
-            if reason_match:
-                item.reason = reason_match.group(1).strip()
-
-            # 判断状态：如果有[待确认]，则标记为待确认
-            has_pending = '[待确认' in block
-            item.status = ItemStatus.PENDING if has_pending else ItemStatus.CONFIRMED
+            # 把完整结构化数据存到 item.data
+            item.data = {
+                "role": char_data.get("role"),
+                "age": char_data.get("age"),
+                "gender": char_data.get("gender"),
+                "personality": char_data.get("personality"),
+                "appearance": char_data.get("appearance"),
+                "background": char_data.get("background"),
+                "speech_style": char_data.get("speech_style"),
+                "vocabulary": char_data.get("vocabulary", []),
+                "sentence_patterns": char_data.get("sentence_patterns", []),
+                "dialogue_examples": char_data.get("dialogue_examples", []),
+                "relationships": char_data.get("relationships", []),
+                "state": char_data.get("state"),
+                "core_traits": char_data.get("core_traits", []),
+            }
 
             items.append(item)
 
-        # 如果没有解析到任何item，尝试从原文简单提取
-        if not items:
-            items = self._fallback_extract(original_input)
+        # 解析地点
+        for loc_data in data.get("world", {}).get("locations", []):
+            if not loc_data.get("name"):
+                continue
+
+            item = ExtractedItem()
+            item.type = ItemType.LOCATION
+            item.action = ItemAction.CREATE
+            item.name = loc_data["name"]
+            item.status = ItemStatus.CONFIRMED
+            item.data = {
+                "description": loc_data.get("description"),
+                "characters_present": loc_data.get("characters_present", []),
+            }
+            items.append(item)
+
+        # 解析事件
+        for event_data in data.get("world", {}).get("events", []):
+            if not event_data.get("description"):
+                continue
+
+            item = ExtractedItem()
+            item.type = ItemType.EVENT
+            item.action = ItemAction.CREATE
+            item.name = event_data.get("id", "") or event_data.get("description", "")[:20]
+            item.status = ItemStatus.CONFIRMED
+            item.data = {
+                "timestamp": event_data.get("timestamp"),
+                "description": event_data.get("description"),
+                "participants": event_data.get("participants", []),
+                "outcome": event_data.get("outcome"),
+            }
+            items.append(item)
 
         return items
 
@@ -323,21 +335,8 @@ reason: 为什么提取这个
         return result
 
     def _fallback_extract(self, user_input: str) -> list:
-        """兜底提取：简单的关键词匹配"""
-        items = []
-
-        # 简单的角色名提取（以"叫/名为/是"等关键词）
-        char_pattern = re.compile(r'(?:创建|添加|新建|角色)[:：]?\s*([^\s，,，]+', re.IGNORECASE)
-        for match in char_pattern.finditer(user_input):
-            items.append(ExtractedItem(
-                type=ItemType.CHARACTER,
-                action=ItemAction.CREATE,
-                name=match.group(1),
-                summary=f"从输入中识别到角色名：{match.group(1)}",
-                reason="用户提到创建角色",
-            ))
-
-        return items
+        """兜底提取：返回空列表，避免正则错误"""
+        return []
 
     def _extract_names(self, text: str) -> list:
         """提取文本中提到的名字"""
@@ -345,7 +344,7 @@ reason: 为什么提取这个
         names = []
 
         # 提取"XXX说"、"XXX道"等对话格式中的名字
-        speaker_pattern = re.compile(r'["""]([^"""]+)["""]\s*[说问道叫喊]|([^\s，,。！]+)\s*[说问道叫喊]')
+        speaker_pattern = re.compile(r'["\u201c\u201d]([^"\u201c\u201d]+)["\u201c\u201d]\s*[说问道叫喊]|([^\s，,。！]+)\s*[说问道叫喊]')
         for match in speaker_pattern.finditer(text):
             name = match.group(1) or match.group(2)
             if name and len(name) <= 4:
@@ -393,122 +392,261 @@ reason: 为什么提取这个
         return ", ".join(parts) if parts else ""
 
     def _apply_character(self, item: "ExtractedItem", context: "SessionContext") -> bool:
-        """应用角色变更到书中 - 两级提取"""
+        """应用角色变更到书中
+
+        第一轮已输出完整结构化数据，直接用于增量合并。
+        """
         if self.book is None:
             return False
 
-        description = item.data.get('description', '')
-        if not description:
-            return False
-
-        # 第二级提取：从description中用短Context提取字段
-        extracted = self._extract_character_fields(item.name, description)
-        if not extracted:
-            return False
+        # 第一轮输出的结构化数据
+        char_data = item.data
 
         if item.action == ItemAction.CREATE:
-            char = CharacterCard(
-                name=item.name,
-                role=extracted.get('role', '配角'),
-                age=extracted.get('age', '未知'),
-                gender=extracted.get('gender', '未知'),
-                personality=extracted.get('personality', ''),
-                appearance=extracted.get('appearance', ''),
-                background=extracted.get('background', ''),
-                speech_style=extracted.get('speech_style', ''),
-            )
-            # 处理无法直接映射的字段：存入 background 附录
-            extra_parts = []
-            for key in ['habits', 'mannerisms', 'interests', 'vocabulary', 'sentence_patterns']:
-                val = extracted.get(key, '')
-                if val:
-                    extra_parts.append(f"【{key}】{val}")
-            if extra_parts:
-                existing_bg = char.background or ''
-                char.background = existing_bg + ('；' if existing_bg else '') + '；'.join(extra_parts)
+            # 先检查角色是否已存在，已存在则当作UPDATE处理
+            existing = self.book.get_character(item.name)
+            if existing:
+                self._merge_character_data(existing, char_data)
+                self.book.save()
+                return True
+            # 不存在才创建新的
+            char = CharacterCard(name=item.name, role=char_data.get('role') or '配角')
+            self._merge_character_data(char, char_data)
             self.book.add_character(char)
             self.book.save()
             return True
 
         elif item.action == ItemAction.UPDATE:
-            char = self.book.get_character(item.name)
-            if char:
-                # 直接映射的标准字段
-                standard_fields = ['role', 'age', 'gender', 'personality', 'appearance',
-                                   'background', 'speech_style', 'vocabulary', 'sentence_patterns']
-                for key in standard_fields:
-                    if key in extracted and hasattr(char, key):
-                        current = getattr(char, key)
-                        value = extracted[key]
-                        if not current or (isinstance(current, str) and len(current) < len(value)):
-                            setattr(char, key, value)
-                # 无法直接映射的字段：追加到 background（去重）
-                extra_parts = []
-                for key in ['habits', 'mannerisms', 'interests']:
-                    val = extracted.get(key, '')
-                    if val:
-                        # 同一 key 只取最长值（最丰富的），避免重复
-                        tag = f"【{key}】"
-                        existing_in_bg = char.background or ''
-                        # 查找已存在的同key内容
-                        import re
-                        existing_vals = re.findall(rf'{re.escape(tag)}(.*?)(?=；【|\Z)', existing_in_bg, re.DOTALL)
-                        if existing_vals:
-                            # key已存在，只在新值更长时更新
-                            longest = max(existing_vals, key=len)
-                            if len(val) > len(longest):
-                                # 替换旧的
-                                old_entry = tag + longest
-                                new_entry = tag + val
-                                char.background = existing_in_bg.replace(old_entry, new_entry, 1)
-                        else:
-                            # key不存在，直接追加
-                            extra_parts.append(f"【{key}】{val}")
-                if extra_parts:
-                    current_bg = char.background or ''
-                    char.background = current_bg + ('；' if current_bg else '') + '；'.join(extra_parts)
-                self.book.save()
-                return True
+            existing = self.book.get_character(item.name)
+            if existing:
+                self._merge_character_data(existing, char_data)
+            else:
+                # UPDATE但角色不存在，转为CREATE
+                existing = CharacterCard(name=item.name, role=char_data.get('role') or '配角')
+                self._merge_character_data(existing, char_data)
+                self.book.add_character(existing)
+            self.book.save()
+            return True
 
         return False
 
-    def _extract_character_fields(self, name: str, description: str) -> dict:
-        """从角色描述中提取标准字段（第二级提取，Context短，格式约束稳定）"""
-        prompt = f"""从以下角色描述中提取信息，输出标准JSON格式：
+    def _merge_character_data(self, char: "CharacterCard", data: dict):
+        """增量合并结构化数据到角色卡"""
+        # 基础字段
+        for field in ['role', 'age', 'gender', 'personality', 'background']:
+            val = data.get(field)
+            if val and str(val).strip():
+                current = getattr(char, field, '') or ''
+                if not current or len(str(val)) > len(current):
+                    setattr(char, field, val)
 
-角色名：{name}
-描述：{description}
+        # appearance 是 dict 或 string
+        appearance = data.get('appearance', {})
+        if isinstance(appearance, dict):
+            parts = []
+            for k, v in appearance.items():
+                if k == 'signature_details' and isinstance(v, list):
+                    parts.extend([d for d in v if d])
+                elif v:
+                    parts.append(str(v))
+            if parts:
+                current = char.appearance or ''
+                new_val = '；'.join(parts)
+                if not current or len(new_val) > len(current):
+                    char.appearance = new_val
+        elif appearance and str(appearance).strip():
+            current = char.appearance or ''
+            if not current or len(str(appearance)) > len(current):
+                char.appearance = str(appearance)
 
-输出格式（只返回一个JSON对象，不要其他内容）：
-{{
-  "role": "主角/配角/反派/路人（如描述中明确指出，否则写\"配角\"）",
-  "age": "年龄，如未提及写\"未知\"",
-  "gender": "性别，如未提及写\"未知\"",
-  "personality": "性格特点，一句话概括",
-  "appearance": "外貌特征，简洁描述（不要重复性格）",
-  "background": "背景故事，简洁描述",
-  "habits": "行为习惯，如\"习惯将纸张倾斜三十度写字\"（行为而非心理）",
-  "mannerisms": "行为特点/小动作，如\"无意识绕辫梢\"\"敲手指\"（具体动作描写）",
-  "speech_style": "语言风格，如\"说话带草原口音\"\"常用倒装句\"",
-  "interests": "兴趣爱好，如\"喜爱《窄门》""喜欢收集树叶\""
-}}
+        # speech_style
+        speech = data.get('speech_style', {})
+        if isinstance(speech, dict):
+            parts = [str(v) for v in speech.values() if v and str(v).strip() != 'null']
+            if parts:
+                current = char.speech_style or ''
+                new_val = '；'.join(parts)
+                if not current or len(new_val) > len(current):
+                    char.speech_style = new_val
+        elif speech and str(speech).strip() and str(speech).strip() != 'null':
+            current = char.speech_style or ''
+            if not current or len(str(speech)) > len(current):
+                char.speech_style = str(speech)
 
-如果描述中未提及某项，写空字符串。不要编造信息。"""
+        # vocabulary -> char.vocabulary
+        vocab = data.get('vocabulary', [])
+        if vocab and isinstance(vocab, list):
+            current = char.vocabulary or ''
+            new_val = '；'.join([str(v) for v in vocab if v])
+            if not current or len(new_val) > len(current):
+                char.vocabulary = new_val
+
+        # sentence_patterns
+        patterns = data.get('sentence_patterns', [])
+        if patterns and isinstance(patterns, list):
+            current = char.sentence_patterns or ''
+            new_val = '；'.join([str(p) for p in patterns if p])
+            if not current or len(new_val) > len(current):
+                char.sentence_patterns = new_val
+
+        # dialogue_examples
+        examples = data.get('dialogue_examples', [])
+        if examples and isinstance(examples, list):
+            existing_examples = char.dialogue_examples or []
+            for ex in examples:
+                if ex and ex not in existing_examples:
+                    existing_examples.append(str(ex))
+            char.dialogue_examples = existing_examples
+
+        # relationships
+        rels = data.get('relationships', [])
+        if rels and isinstance(rels, list):
+            from novel_agent.memory.character import Relationship
+            for rel in rels:
+                if not isinstance(rel, dict):
+                    continue
+                target = rel.get('target', '')
+                if not target:
+                    continue
+                # 检查是否已存在该关系
+                existing_rel = next((r for r in char.relationships if r.target == target), None)
+                if existing_rel:
+                    # 更新
+                    for field in ['type', 'status', 'history']:
+                        val = rel.get(field)
+                        if val and str(val).strip():
+                            setattr(existing_rel, field, str(val))
+                else:
+                    # 新增
+                    char.relationships.append(Relationship(
+                        target=str(target),
+                        type=str(rel.get('type', '')),
+                        status=str(rel.get('status', '')),
+                        history=str(rel.get('history', '')),
+                    ))
+
+        # state
+        state = data.get('state', {})
+        if isinstance(state, dict):
+            for field in ['location', 'mood', 'goal']:
+                val = state.get(field)
+                if val and str(val).strip() and str(val).strip() != 'null':
+                    setattr(char.state, field, str(val))
+            events = state.get('recent_events', [])
+            if events and isinstance(events, list):
+                existing = char.state.recent_events or []
+                for ev in events:
+                    if ev and str(ev) not in existing:
+                        existing.append(str(ev))
+                char.state.recent_events = existing
+
+        # core_traits
+        traits = data.get('core_traits', [])
+        if traits and isinstance(traits, list):
+            from novel_agent.memory.character import CoreTrait
+            for t in traits:
+                if not isinstance(t, dict):
+                    continue
+                trait_name = t.get('trait', '')
+                if not trait_name:
+                    continue
+                example = t.get('example', '')
+                existing_trait = next((et for et in char.core_traits if et.trait == trait_name), None)
+                if existing_trait:
+                    if example and not existing_trait.example:
+                        existing_trait.example = str(example)
+                else:
+                    char.core_traits.append(CoreTrait(trait=str(trait_name), example=str(example) if example else ''))
+
+    def _extract_character_fields(
+        self,
+        name: str,
+        description: str,
+        existing_data: dict | None = None
+    ) -> dict:
+        """从角色描述中提取字段（第二轮，Context极短）
+
+        输入：角色现有信息 + 第一轮提取的description
+        输出：只有新增或变化内容的字段（节省token，可控格式）
+
+        Args:
+            name: 角色名
+            description: 第一轮提取的自然语言description
+            existing_data: 角色现有信息（从book加载），用于告诉模型哪些已有
+        """
+        # 构建角色现有信息文本（给模型参考哪些已有）
+        existing_text = "无" if not existing_data else ""
+        if existing_data:
+            lines = []
+            for k, v in existing_data.items():
+                if v and str(v).strip():
+                    # background里的【key】格式拆开显示，更易读
+                    if k == 'background' and '【' in str(v):
+                        parts = []
+                        import re
+                        for match in re.finditer(r'【([^】]+)】([^【]+)', str(v)):
+                            parts.append(f"{match.group(1)}={match.group(2)}")
+                        if parts:
+                            lines.append(f"  {k}: {'；'.join(parts)}")
+                        else:
+                            lines.append(f"  {k}: {v}")
+                    else:
+                        lines.append(f"  {k}: {v}")
+            existing_text = "\n".join(lines) if lines else "无"
+
+        prompt = f"""## 角色现有信息（来自角色卡）
+
+{existing_text}
+
+## 第一轮提取信息（来自原文）
+
+{description if description.strip() else "(无description)"}
+
+## 任务
+
+对比「角色现有信息」和「第一轮提取信息」，只输出有**新增**或**更完整**的内容。
+输出一个JSON对象，key是字段名，value是新内容。
+如果某字段在提取信息中没有新增内容，写空字符串。
+
+## 字段说明
+
+- role: 主角/配角/反派/路人（已有角色默认可信，第一轮提及才更新）
+- age: 年龄（从未提及写"未知"）
+- gender: 性别（从未提及写"未知"）
+- personality: 性格特点（一句话，如有新维度才更新）
+- appearance: 外貌特征（新增细节才更新）
+- background: 背景故事（新增事件才更新，【habits】【interests】等子字段分开写）
+- speech_style: 语言风格（新增描述才更新）
+- habits: 行为习惯（具体动作描写，从description中提取）
+- mannerisms: 小动作/无意识习惯（具体动作描写）
+- interests: 兴趣爱好（具体爱好）
+- core_traits: 角色核心特质（2-3个词概括）
+- relationships: 角色关系（格式：对方角色名-关系描述）
+
+## 规则
+
+- 只输出有实际新增信息的字段，其他全删
+- 不要重复已有信息
+- 不要编造信息
+- 严格JSON格式，只返回一个对象，不要其他文字
+
+输出："""
 
         try:
             response = self.provider.chat(
                 [ChatMessage(role="user", content=prompt)],
                 temperature=0.3,
-                max_tokens=800,
+                max_tokens=600,
             )
             import json
-            # 提取JSON
             content = response.content.strip()
-            # 尝试从```中提取
+            # 提取JSON（可能有```json wrapper）
             import re
             json_match = re.search(r'\{.*\}', content, re.DOTALL)
             if json_match:
-                return json.loads(json_match.group(0))
+                result = json.loads(json_match.group(0))
+                # 过滤：只保留非空值
+                return {k: v for k, v in result.items() if v and str(v).strip()}
             return {}
         except Exception:
             return {}
@@ -517,25 +655,20 @@ reason: 为什么提取这个
         """应用事件到书中"""
         if self.book is None:
             return False
-        # 确保 world 已初始化
         if self.book.world is None:
             self.book.init_world()
 
-        description = item.data.get('description', '')
-        if not description:
-            return False
-
-        # 第二级提取：从description中提取事件字段
-        extracted = self._extract_event_fields(item.name, description)
-        if not extracted:
+        data = item.data
+        desc = data.get('description', '')
+        if not desc:
             return False
 
         event = PlotEvent(
             id=f"event_{item.name[:20]}",
-            timestamp=extracted.get('timestamp', '未知时间'),
-            description=extracted.get('description', description),
-            participants=extracted.get('participants', []),
-            outcome=extracted.get('outcome', ''),
+            timestamp=data.get('timestamp') or '未知时间',
+            description=desc,
+            participants=data.get('participants', []),
+            outcome=data.get('outcome') or '',
         )
         self.book.world.add_event(event)
         self.book.save()
@@ -545,24 +678,33 @@ reason: 为什么提取这个
         """应用世界设定（地点）到书中"""
         if self.book is None:
             return False
-        # 确保 world 已初始化
         if self.book.world is None:
             self.book.init_world()
 
-        description = item.data.get('description', '')
-        if not description:
+        data = item.data
+        desc = data.get('description', '')
+        if not desc:
             return False
 
-        # 第二级提取：从description中提取地点字段
-        extracted = self._extract_location_fields(item.name, description)
-        if not extracted:
-            return False
+        # description可能是dict或string
+        if isinstance(desc, dict):
+            env = str(desc.get('environment', '')) if desc.get('environment') else ''
+            atm = str(desc.get('atmosphere', '')) if desc.get('atmosphere') else ''
+            feat = desc.get('features', '')
+            if isinstance(feat, list):
+                feat = '、'.join([str(f) for f in feat if f])
+            else:
+                feat = str(feat) if feat else ''
+            parts = [p for p in [env, atm, feat] if p]
+            desc_text = '；'.join(parts)
+        else:
+            desc_text = str(desc) if desc else ''
 
         location = Location(
             id=f"loc_{item.name[:20]}",
             name=item.name,
-            description=extracted.get('description', description),
-            characters_present=extracted.get('characters_present', []),
+            description=desc_text,
+            characters_present=data.get('characters_present', []),
         )
         self.book.world.add_location(location)
         self.book.save()
