@@ -109,6 +109,19 @@ class Message:
 
 
 @dataclass
+class RoleplayConfig:
+    """
+    角色对话配置（参考 SillyTavern CharMemory）
+
+    对话流程：
+    - 0 ~ max_history 条：纯上下文，1次LLM调用
+    - 满 max_history 条时：压缩历史 → 提取关键事件 → 写入分支md → 清空历史，保留最近 keep_recent 条
+    """
+    max_history: int = 20       # 触发压缩的对话轮数（可配置）
+    keep_recent: int = 2        # 压缩后保留最近几条（可配置）
+
+
+@dataclass
 class SessionContext:
     """会话上下文 - 支撑当前会话的工作状态"""
     # 模式
@@ -120,6 +133,13 @@ class SessionContext:
 
     # 当前选中角色（ROLEPLAY 模式使用）
     selected_character: str = ""
+
+    # ROLEPLAY 模式配置
+    roleplay_config: RoleplayConfig = field(default_factory=RoleplayConfig)
+
+    # 对话轮数计数器（每次 user+assistant = 1轮）
+    # 满 roleplay_config.max_history 时触发压缩
+    roleplay_message_count: int = 0
 
     # 当前会话已收集的信息（用于指代消解）
     referenced_names: list[str] = field(default_factory=list)
@@ -164,6 +184,11 @@ class SessionContext:
             "target_type": self.target_type,
             "target_id": self.target_id,
             "selected_character": self.selected_character,
+            "roleplay_config": {
+                "max_history": self.roleplay_config.max_history,
+                "keep_recent": self.roleplay_config.keep_recent,
+            },
+            "roleplay_message_count": self.roleplay_message_count,
             "referenced_names": self.referenced_names,
             "pending_items": [i.to_dict() for i in self.pending_items],
             "recent_characters": self.recent_characters,
@@ -177,8 +202,14 @@ class SessionContext:
         ctx.target_id = data.get("target_id", "")
         ctx.selected_character = data.get("selected_character", "")
         ctx.referenced_names = data.get("referenced_names", [])
-        ctx.pending_items = [ExtractedItem.from_dict(i) for i in data.get("pending_items", [])]
         ctx.recent_characters = data.get("recent_characters", [])
+        # ROLEPLAY 配置
+        rp_cfg = data.get("roleplay_config", {})
+        ctx.roleplay_config = RoleplayConfig(
+            max_history=rp_cfg.get("max_history", 20),
+            keep_recent=rp_cfg.get("keep_recent", 2),
+        )
+        ctx.roleplay_message_count = data.get("roleplay_message_count", 0)
         return ctx
 
 

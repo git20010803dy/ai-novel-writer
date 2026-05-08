@@ -1,9 +1,14 @@
-"""角色对话提取器 - 参考 SillyTavern 的角色扮演系统
+"""角色对话提取器 - 参考 SillyTavern CharMemory
 
 特点：
 - 只传选中角色的信息给 LLM
-- 对话后自动提取记忆写入分支（不更新 CharacterCard 主干）
-- 支持向量检索相关记忆
+- 对话时注入全量分支记忆（LLM 自己判断相关）
+- 满 N 轮对话时触发压缩：提取关键事件写入分支 md（不更新角色卡）
+- 不做向量检索，依赖 LLM 语义判断
+
+对话流程（参考 SillyTavern CharMemory）：
+- 0 ~ max_history 轮：纯上下文，1 次 LLM 调用
+- 满 max_history 轮时：compress_and_save() → 压缩历史 → 写入分支 → 清空，保留最近 keep_recent 条
 """
 
 import uuid
@@ -21,12 +26,12 @@ if TYPE_CHECKING:
 
 class RoleplayExtractor(ContentExtractor):
     """
-    角色对话提取器（参考 SillyTavern）
+    角色对话提取器（参考 SillyTavern CharMemory）
 
     与 EnrichmentExtractor 的区别：
     - 只传选中角色的信息（不是所有角色）
-    - 对话后自动提取记忆写入分支（不更新 CharacterCard）
-    - 支持向量检索相关记忆
+    - 对话时注入全量分支记忆（LLM 自己判断相关）
+    - 满 N 轮触发压缩，不每轮提取
     """
 
     def __init__(
@@ -52,15 +57,13 @@ class RoleplayExtractor(ContentExtractor):
 
         流程：
         1. 确定选中角色
-        2. 构建角色信息（只选中角色）
-        3. 构建对话历史
+        2. 构建角色信息（只选中角色 + 全量分支记忆）
+        3. 构建对话历史（只含最近 N 条）
         4. 构建 prompt 并调用 LLM
-        5. 对话后自动提取记忆写入分支
         """
         # 获取选中角色
         selected = context.selected_character or self.selected_character
         if not selected:
-            # 没有选中角色，返回错误提示
             return ExtractionResult(
                 items=[],
                 response="请先选择一个角色进行对话",
@@ -68,10 +71,10 @@ class RoleplayExtractor(ContentExtractor):
                 context_update={},
             )
 
-        # 1. 构建角色信息
+        # 1. 构建角色信息（只选中角色）
         char_info = self._build_char_info(selected)
 
-        # 2. 构建对话历史
+        # 2. 构建对话历史（只含最近 N 条）
         history_text = self._build_history_text(session_history, selected)
 
         # 3. 构建 prompt
@@ -84,11 +87,6 @@ class RoleplayExtractor(ContentExtractor):
         ]
         response = self.provider.chat(messages, temperature=0.8)
 
-        # 5. 对话后自动提取记忆并写入分支（不更新 CharacterCard）
-        self._extract_and_save_memory(
-            selected, user_input, response.content, session_history
-        )
-
         return ExtractionResult(
             items=[],
             response=response.content,
@@ -97,7 +95,7 @@ class RoleplayExtractor(ContentExtractor):
         )
 
     def _build_char_info(self, char_name: str) -> str:
-        """构建选中角色的信息"""
+        """构建选中角色的信息（只选中的角色 + 全量分支记忆）"""
         cc = self.book.get_character(char_name)
         if not cc:
             return f"【{char_name}】角色信息未找到"
@@ -125,12 +123,8 @@ class RoleplayExtractor(ContentExtractor):
         if cc.sentence_patterns:
             info_parts.append(f"常用句式：{cc.sentence_patterns}")
 
-        # 从分支加载对话记忆（用于上下文）
-        memories = self.branch_manager.get_memories_for_injection(
-            char_name,
-            current_situation=None,
-            limit=5,
-        )
+        # 注入全量分支记忆（LLM 自己判断哪些相关，不做向量检索）
+        memories = self.branch_manager.get_all_memories(char_name)
         if memories:
             info_parts.append(f"\n## 对话记忆\n{memories}")
 
@@ -157,7 +151,6 @@ class RoleplayExtractor(ContentExtractor):
             if role == "user":
                 lines.append(f"用户：{content[:300]}")
             else:
-                # 假设 assistant 消息的 char_name 字段
                 char_name = msg.get("char_name", selected_char)
                 lines.append(f"{char_name}：{content[:300]}")
 
@@ -184,7 +177,6 @@ class RoleplayExtractor(ContentExtractor):
         )
 
         if is_description:
-            # 描述性问题 → 输出叙事性描写
             return f"""# 场景描述任务
 
 ## 角色设定
@@ -199,7 +191,6 @@ class RoleplayExtractor(ContentExtractor):
 请用一段生动的叙事性文字描述场景中人物的外貌、动作、神态。
 只输出描写，不要输出"他说"或"她想"这类叙述者语言。"""
         else:
-            # 对话性问题 → 输出角色台词和动作
             return f"""# 角色扮演继续
 
 ## 角色设定
@@ -224,44 +215,103 @@ class RoleplayExtractor(ContentExtractor):
 如果用户要求描述场景，可以用叙事性文字描写。
 不要生成用户角色的对话。"""
 
-    def _extract_and_save_memory(
+    def compress_and_save(
         self,
         char_name: str,
-        user_input: str,
-        ai_response: str,
-        history: list[dict],
-    ):
+        session_history: list[dict],
+    ) -> str:
         """
-        从对话中提取记忆并写入分支
+        压缩历史对话，提取关键事件写入分支 md
 
-        参考 SillyTavern CharMemory：
-        - 从对话中提取事件和关系变化
-        - 用过去时、第三人称
-        - 格式：- [角色, 他人 — 简短描述]
+        参考 SillyTavern CharMemory 压缩提示词：
+        - 从全部 session_history 中提取关键事件
+        - 格式：[角色, 他人 — 简短描述] + 详细描述（过去时、第三人称）
+        - 只提取"角色会在几周后主动提起"的事件
+        - 最多生成5条
+
+        Args:
+            char_name: 角色名
+            session_history: 全部对话历史（即将被清空的）
+
+        Returns:
+            "COMPRESSED: N" 表示写入了 N 条记忆，"NO_MEMORY" 表示无重要事件
         """
-        # 构建历史文本用于提取
-        history_text = ""
-        if history:
-            lines = []
-            for msg in history[-4:]:
-                role = "用户" if msg.get("role") == "user" else char_name
-                lines.append(f"{role}：{msg.get('content', '')[:200]}")
-            history_text = "\n".join(lines)
+        if not session_history:
+            return "NO_MEMORY"
 
-        # 提取 prompt
-        extract_prompt = (
-            f"从以下对话中提取关键事件和关系变化，写入角色 {char_name} 的记忆。\n\n"
-            f"对话历史：\n{history_text if history_text else '（无历史）'}\n\n"
-            f"当前对话：\n用户：{user_input}\n{char_name}：{ai_response}\n\n"
-            f"要求：\n"
-            f"- 只记录和 {char_name} 相关的事件和变化\n"
-            f"- 格式必须严格按以下格式：\n"
-            f"- [{char_name}, 他人 — 简短描述]\n"
-            f"  详细描述（一句过去时的话）\n"
-            f"- 如果没有重要事件，回复：NO_MEMORY\n"
-            f"- 不要添加额外解释\n"
-            f"- 重要事件包括：关系变化、重要行为、情感变化、承诺、事件"
-        )
+        # 构建历史文本
+        history_lines = []
+        for msg in session_history:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if role == "user":
+                history_lines.append(f"用户：{content}")
+            else:
+                char_name_in_msg = msg.get("char_name", char_name)
+                history_lines.append(f"{char_name_in_msg}：{content}")
+
+        history_text = "\n".join(history_lines)
+
+        # 已有记忆（用于避免重复提取）
+        existing_memories = self.branch_manager.get_all_memories(char_name)
+        if existing_memories:
+            memory_context = f"""===== START EXTRACTED MEMORIES =====
+{existing_memories}
+===== END EXTRACTED MEMORIES ====="""
+        else:
+            memory_context = "（该角色暂无历史记忆）"
+
+        # 角色信息（边界约束，防止重复提取角色特征）
+        cc = self.book.get_character(char_name)
+        char_card_context = ""
+        if cc:
+            char_card_context = f"""===== CHARACTER CARD BOUNDARY =====
+角色名：{cc.name}
+角色设定：{cc.role}。{cc.personality}
+说话方式：{cc.speech_style or '无特殊要求'}
+===== END CHARACTER CARD BOUNDARY ====="""
+
+        # 压缩提取提示词（参考 CharMemory 5部分结构）
+        extract_prompt = f"""# 记忆提取任务
+
+{char_card_context}
+
+{memory_context}
+
+## 对话历史（待提取）
+{history_text}
+
+---
+
+## 提取要求
+
+请从对话历史中提取角色 **{char_name}** 相关的关键事件，写入角色记忆。
+
+### Topic Tag 格式（必须，第一行）
+```
+- [角色名, 他人 — 简短具体描述]
+  详细描述（一句话，过去时，第三人称）
+```
+
+### 重要规则
+1. **Topic Tag 必须放第一行** — 描述要具体（"第一次见面" 而非 "重要事件"）
+2. **只提取结果，不提取过程** — 避免逐句描写
+3. **过去时、第三人称** — "萨阿黛送给了明远一个书签" 而非 "萨阿黛正在做书签"
+4. **只提取"角色会在几周后主动提起"的事件**
+5. **最多生成5条记忆**（如果对话中事件不足3条，只生成实际有的）
+6. **不要重复已有记忆中的事件**
+
+### 不要提取
+- 角色的基本性格特征（已在角色卡中）
+- 临时状态（"今天心情不错"）
+- 纯对话内容（除非有重要事件发生）
+- 元叙事（"角色扮演开始了"）
+
+### 如果没有重要事件
+回复：NO_MEMORY
+
+### 输出格式
+只输出记忆内容，不要添加额外解释。"""
 
         messages = [ChatMessage(role="user", content=extract_prompt)]
 
@@ -269,22 +319,29 @@ class RoleplayExtractor(ContentExtractor):
             result = self.provider.chat(messages, temperature=0.3)
 
             if result.content.strip() == "NO_MEMORY":
-                return  # 没有重要事件，不写入
+                return "NO_MEMORY"
 
-            # 解析结果，写入分支
             memory_block = result.content.strip()
-            if memory_block.startswith("-") or memory_block.startswith("-"):
+            if memory_block.startswith("-"):
+                # 追加写入分支文件
                 memory_id = str(uuid.uuid4())[:8]
-                self.branch_manager.append_memory(char_name, memory_block, memory_id)
+                self.branch_manager.append_memory(
+                    char_name, memory_block, memory_id, skip_vector=True
+                )
+
+                # 统计写入了多少条（以 - 开头的行为计数）
+                count = len([l for l in memory_block.split("\n") if l.strip().startswith("-")])
+                return f"COMPRESSED: {count}"
 
         except Exception as e:
-            # 提取失败不影响对话流程
-            print(f"记忆提取失败: {e}")
+            print(f"记忆压缩失败: {e}")
 
-    def confirm(self, item: ExtractedItem, context: SessionContext) -> bool:
-        """RoleplayExtractor 不需要 confirm（只生成回复）"""
-        return False
+        return "NO_MEMORY"
 
     def set_selected_character(self, char_name: str):
         """设置当前选中角色"""
         self.selected_character = char_name
+
+    def confirm(self, item: ExtractedItem, context: SessionContext) -> bool:
+        """RoleplayExtractor 不需要 confirm（只生成回复）"""
+        return False

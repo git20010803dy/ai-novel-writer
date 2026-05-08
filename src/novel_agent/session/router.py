@@ -68,11 +68,13 @@ class SessionOrchestrator:
         """
         处理用户输入
 
-        流程：
+        流程（ROLEPLAY 模式）：
         1. 保存用户消息
-        2. 提取信息
-        3. 返回响应
-        4. 记录日志（由provider自动记录）
+        2. 调用提取器生成回复
+        3. 添加助手消息
+        4. 更新对话轮数计数器
+        5. 满 N 轮时触发压缩：提取关键事件 → 写入分支 → 清空历史，保留最近 K 条
+        6. 保存会话
         """
 
         # 1. 添加用户消息
@@ -104,7 +106,40 @@ class SessionOrchestrator:
                     else:
                         setattr(self.session.context, key, value)
 
-        # 5. 保存会话
+        # 6. ROLEPLAY 模式：更新对话轮数计数器，满 N 轮触发压缩
+        if self.session.mode == SessionMode.ROLEPLAY:
+            self.session.context.roleplay_message_count += 1
+
+            cfg = self.session.context.roleplay_config
+            selected_char = self.session.context.selected_character
+
+            if (self.session.context.roleplay_message_count >= cfg.max_history
+                    and selected_char
+                    and hasattr(self.extractor, 'compress_and_save')):
+                # 满 N 轮，触发压缩
+                print(f"[压缩] 满 {cfg.max_history} 轮，开始压缩历史...")
+
+                # 把全部历史传给压缩函数
+                all_history = self.session.get_history()
+                compress_result = self.extractor.compress_and_save(
+                    selected_char, all_history
+                )
+                print(f"[压缩] 结果: {compress_result}")
+
+                # 清空历史，只保留最近 K 条
+                keep = cfg.keep_recent
+                if keep > 0 and len(all_history) > keep:
+                    kept_messages = all_history[-keep:]
+                    from novel_agent.session.models import Message
+                    self.session.messages = [
+                        Message.from_dict(m) for m in kept_messages
+                    ]
+
+                # 重置计数器
+                self.session.context.roleplay_message_count = 0
+                print(f"[压缩] 历史已清空，保留最近 {cfg.keep_recent} 条")
+
+        # 7. 保存会话
         self.session.save(Path(self.book.path))
 
         return ProcessResult(
