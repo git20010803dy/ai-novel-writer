@@ -46,7 +46,9 @@ from novel_agent.session.models import (
     ItemAction,
     ItemStatus,
 )
-from novel_agent.session.enricher import ContentExtractor, EnrichmentExtractor, RoleplayExtractor
+from novel_agent.session.enricher import ContentExtractor, EnrichmentExtractor
+from novel_agent.session.roleplay import RoleplayExtractor
+from novel_agent.session.branch_manager import BranchManager
 from novel_agent.session.router import SessionOrchestrator, SessionManager
 
 __all__ = [
@@ -63,6 +65,8 @@ __all__ = [
     "ContentExtractor",
     "EnrichmentExtractor",
     "RoleplayExtractor",
+    # 分支管理器
+    "BranchManager",
     # 编排器
     "SessionOrchestrator",
     "SessionManager",

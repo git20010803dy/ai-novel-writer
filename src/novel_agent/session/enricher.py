@@ -11,6 +11,12 @@ from novel_agent.prompts import PromptManager
 from novel_agent.session.models import ExtractedItem, ItemType, ItemAction, ItemStatus, SessionMode
 from novel_agent.plot.world import Location, PlotEvent
 
+# 可选导入 BranchManager，避免循环依赖
+try:
+    from novel_agent.session.branch_manager import BranchManager
+except ImportError:
+    BranchManager = None
+
 
 @dataclass
 class ExtractionResult:
@@ -43,10 +49,11 @@ class EnrichmentExtractor(ContentExtractor):
     - 支持创建和更新操作
     """
 
-    def __init__(self, provider: BaseProvider, book: "Book" = None):
+    def __init__(self, provider: BaseProvider, book: "Book" = None, branch_manager = None):
         self.provider = provider
         self.book = book
         self.prompt_manager = PromptManager.get_instance()
+        self.branch_manager = branch_manager  # 分支管理器（可选）
 
     def extract(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> ExtractionResult:
         """从用户输入中提取设定信息"""
@@ -408,12 +415,15 @@ class EnrichmentExtractor(ContentExtractor):
             if existing:
                 self._merge_character_data(existing, char_data)
                 self.book.save()
-                return True
-            # 不存在才创建新的
-            char = CharacterCard(name=item.name, role=char_data.get('role') or '配角')
-            self._merge_character_data(char, char_data)
-            self.book.add_character(char)
-            self.book.save()
+            else:
+                # 不存在才创建新的
+                char = CharacterCard(name=item.name, role=char_data.get('role') or '配角')
+                self._merge_character_data(char, char_data)
+                self.book.add_character(char)
+                self.book.save()
+            # 写入对话分支记忆
+            if self.branch_manager:
+                self._append_branch_memory(item)
             return True
 
         elif item.action == ItemAction.UPDATE:
@@ -426,9 +436,52 @@ class EnrichmentExtractor(ContentExtractor):
                 self._merge_character_data(existing, char_data)
                 self.book.add_character(existing)
             self.book.save()
+            # 写入对话分支记忆
+            if self.branch_manager:
+                self._append_branch_memory(item)
             return True
 
         return False
+
+    def _append_branch_memory(self, item: "ExtractedItem"):
+        """从 ExtractedItem 提取 <memory> 格式的记忆块并写入分支文件"""
+        if not item.name or not item.data:
+            return
+
+        char_data = item.data
+        facts = []
+
+        # 从 char_data 提取关键信息构建记忆
+        if char_data.get('personality'):
+            facts.append(f"性格：{char_data['personality']}")
+        if char_data.get('state') and isinstance(char_data['state'], dict):
+            state = char_data['state']
+            if state.get('mood'):
+                facts.append(f"情绪：{state['mood']}")
+            if state.get('goal'):
+                facts.append(f"目标：{state['goal']}")
+        if char_data.get('relationships') and isinstance(char_data['relationships'], list):
+            for rel in char_data['relationships']:
+                if isinstance(rel, dict):
+                    target = rel.get('target', '')
+                    rtype = rel.get('type', '')
+                    if target and rtype:
+                        facts.append(f"与{target}的关系：{rtype}")
+        if char_data.get('core_traits') and isinstance(char_data['core_traits'], list):
+            traits = []
+            for t in char_data['core_traits']:
+                if isinstance(t, dict) and t.get('trait'):
+                    traits.append(t['trait'])
+            if traits:
+                facts.append(f"特质：{'、'.join(traits[:3])}")
+
+        if not facts:
+            return
+
+        # 格式参考 SillyTavern：- [角色名 — 简短描述]
+        desc = "。".join(facts[:2])
+        memory_block = f"- [{item.name} — {desc}]"
+        self.branch_manager.append_memory(item.name, memory_block)
 
     def _merge_character_data(self, char: "CharacterCard", data: dict):
         """增量合并结构化数据到角色卡"""
@@ -788,44 +841,4 @@ class EnrichmentExtractor(ContentExtractor):
             return {}
 
 
-class RoleplayExtractor(ContentExtractor):
-    """
-    角色扮演提取器（未来扩展）
-    - 管理多角色对话上下文
-    - 提取角色行动和对话
-    - 更新角色状态
-    """
 
-    def __init__(self, provider: BaseProvider, book: "Book" = None):
-        self.provider = provider
-        self.book = book
-
-    def extract(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> ExtractionResult:
-        """从对话中提取角色扮演内容"""
-
-        # 构建角色扮演提示
-        prompt = self._build_roleplay_prompt(user_input, context, session_history)
-
-        messages = [
-            ChatMessage(role="system", content=self._get_system_prompt()),
-            ChatMessage(role="user", content=prompt),
-        ]
-
-        response = self.provider.chat(messages, temperature=0.8)
-
-        return ExtractionResult(
-            items=[],
-            response=response.content,
-            needs_confirm=False,
-            context_update={},
-        )
-
-    def confirm(self, item: "ExtractedItem", context: "SessionContext") -> bool:
-        """角色扮演不需要确认"""
-        return False
-
-    def _get_system_prompt(self) -> str:
-        return """你是一个角色扮演助手。"""
-
-    def _build_roleplay_prompt(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> str:
-        return user_input

@@ -8,6 +8,7 @@ from novel_agent.models.provider import BaseProvider, ChatMessage
 from novel_agent.session.models import Session, SessionContext, SessionMode, Message, ExtractedItem
 from novel_agent.session.enricher import ExtractionResult
 from novel_agent.session.enricher import ContentExtractor, EnrichmentExtractor
+from novel_agent.session.branch_manager import BranchManager
 
 
 @dataclass
@@ -36,13 +37,23 @@ class SessionOrchestrator:
         book: "Book",
         provider: BaseProvider,
         extractor: Optional[ContentExtractor] = None,
+        branch_manager: Optional[BranchManager] = None,
     ):
         self.session = session
         self.book = book
         self.provider = provider
         # 同步 session.mode → context.mode
         self.session.context.mode = session.mode
-        self.extractor = extractor or EnrichmentExtractor(provider, book)
+        # 分支管理器
+        self.branch_manager = branch_manager or BranchManager(book.path)
+        # 根据 mode 选择提取器
+        if extractor:
+            self.extractor = extractor
+        elif session.mode == SessionMode.ROLEPLAY:
+            from novel_agent.session.roleplay import RoleplayExtractor
+            self.extractor = RoleplayExtractor(provider, book, self.branch_manager)
+        else:
+            self.extractor = EnrichmentExtractor(provider, book, self.branch_manager)
 
     def process(self, user_input: str) -> ProcessResult:
         """
@@ -186,7 +197,7 @@ class SessionManager:
         session = Session(
             book_id=self.book.id,
             mode=mode,
-            model=model or self.provider.model_name,
+            model=model or getattr(self.provider, 'model_name', None) or self.provider.name,
             temperature=temperature,
             title=title or f"会话 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
             context=SessionContext(mode=mode),
