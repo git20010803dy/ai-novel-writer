@@ -40,6 +40,8 @@ class SessionOrchestrator:
         self.session = session
         self.book = book
         self.provider = provider
+        # 同步 session.mode → context.mode
+        self.session.context.mode = session.mode
         self.extractor = extractor or EnrichmentExtractor(provider, book)
 
     def process(self, user_input: str) -> ProcessResult:
@@ -67,7 +69,12 @@ class SessionOrchestrator:
             extracted_items=[i.to_dict() for i in result.items],
         )
 
-        # 4. 更新上下文
+        # 4. 将待确认项加入上下文
+        for item in result.items:
+            if item.status.value == "pending":
+                self.session.context.add_pending(item)
+
+        # 5. 更新上下文
         if result.context_update:
             for key, value in result.context_update.items():
                 if hasattr(self.session.context, key):
@@ -121,9 +128,11 @@ class SessionOrchestrator:
         )
 
     def confirm_all(self) -> ProcessResult:
-        """确认所有待确认项"""
+        """确认所有待确认项（包含pending和confirmed，自动模式下全部保存）"""
         pending = self.session.context.get_pending()
-        return self.confirm([i.id for i in pending])
+        # 自动模式下也处理confirmed项（第一次提取默认全confirmed）
+        all_items = self.session.context.pending_items
+        return self.confirm([i.id for i in all_items])
 
     def reject(self, item_id: str) -> ProcessResult:
         """拒绝某项"""

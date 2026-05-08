@@ -169,7 +169,8 @@ class Book:
     
     def init_world(self, start_time: str = "第1天"):
         """初始化世界"""
-        self.world = PlotWorld()
+        world_file = self.path / "world.yaml" if self.path else None
+        self.world = PlotWorld(world_file=world_file)
         self.world.current_time = start_time
     
     def set_provider(self, provider: BaseProvider):

@@ -22,6 +22,9 @@ class ItemType(str, Enum):
     EVENT = "event"
     WORLD_SETTING = "world_setting"
     RELATIONSHIP = "relationship"
+    LOCATION = "location"  # 地点/场所
+    OBJECT = "object"     # 物品/道具
+    FACTION = "faction"    # 组织/势力
 
 
 class ItemAction(str, Enum):

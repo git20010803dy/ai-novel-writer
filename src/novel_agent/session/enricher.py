@@ -8,7 +8,7 @@ import re
 from novel_agent.models.provider import BaseProvider, ChatMessage
 from novel_agent.memory.character import CharacterCard
 from novel_agent.prompts import PromptManager
-from novel_agent.session.models import ExtractedItem, ItemType, ItemAction, ItemStatus
+from novel_agent.session.models import ExtractedItem, ItemType, ItemAction, ItemStatus, SessionMode
 from novel_agent.plot.world import Location, PlotEvent
 
 
@@ -50,6 +50,21 @@ class EnrichmentExtractor(ContentExtractor):
 
     def extract(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> ExtractionResult:
         """从用户输入中提取设定信息"""
+
+        # Roleplay/Free 模式：直接生成角色扮演回复，不走提取流程
+        if context.mode in (SessionMode.ROLEPLAY, SessionMode.FREE):
+            prompt = self._build_roleplay_prompt(user_input, context, session_history)
+            messages = [
+                ChatMessage(role="system", content=self._get_system_prompt()),
+                ChatMessage(role="user", content=prompt),
+            ]
+            response = self.provider.chat(messages, temperature=0.8)
+            return ExtractionResult(
+                items=[],
+                response=response.content,
+                needs_confirm=False,
+                context_update={},
+            )
 
         # 构建提示
         prompt = self._build_extraction_prompt(user_input, context, session_history)
@@ -93,6 +108,21 @@ class EnrichmentExtractor(ContentExtractor):
 
     def _get_system_prompt(self) -> str:
         """获取系统提示"""
+        if hasattr(self, 'book') and self.book and self.book.path:
+            chars = self.book.list_characters()
+            if chars:
+                char_infos = []
+                for name in chars:
+                    cc = self.book.get_character(name)
+                    info = f"【{cc.name}】{cc.role}。{cc.personality}"
+                    if cc.appearance:
+                        info += f"。外貌：{cc.appearance[:80]}"
+                    if cc.background:
+                        info += f"。背景：{cc.background[:100]}"
+                    if cc.speech_style:
+                        info += f"。语言风格：{cc.speech_style}"
+                    char_infos.append(info)
+                return "# 角色设定\n\n" + "\n\n".join(char_infos)
         return """# 小说设定提取器
 
 你是小说创作的助手，负责从用户的输入中提取和丰富小说设定信息。
@@ -159,6 +189,71 @@ reason: 为什么提取这个
                 prompt_parts.append(f"- {role}: {msg['content'][:200]}")
 
         return "\n".join(prompt_parts)
+
+    def _build_roleplay_prompt(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> str:
+        """构建角色扮演提示"""
+
+        # 获取书中已有角色信息
+        char_infos = []
+        if self.book:
+            for name in self.book.list_characters():
+                cc = self.book.get_character(name)
+                info = f"【{cc.name}】{cc.role}。{cc.personality}"
+                if cc.appearance:
+                    info += f"。外貌：{cc.appearance[:80]}"
+                if cc.background:
+                    info += f"。背景：{cc.background[:100]}"
+                if cc.speech_style:
+                    info += f"。语言风格：{cc.speech_style}"
+                char_infos.append(info)
+
+        # 构建对话历史
+        history_lines = []
+        if session_history:
+            for msg in session_history[-6:]:  # 最近6轮
+                role = "用户" if msg["role"] == "user" else "助手"
+                history_lines.append(f"{role}：{msg['content'][:300]}")
+
+        history_text = "\n".join(history_lines) if history_lines else "（暂无历史）"
+
+        # 判断问题类型，调整回复策略
+        q = user_input.strip()
+        if any(kw in q for kw in ["什么样子", "外貌", "外观", "长相", "在做", "正在", "场景", "描述"]):
+            # 描述性问题 → 输出叙事性描写
+            prompt = f"""# 场景描述任务
+
+根据以下角色设定和对话历史，描述当前场景。
+
+## 角色设定
+{chr(10).join(char_infos)}
+
+## 对话历史
+{history_text}
+
+## 用户要求
+"{user_input}"
+
+请用一段生动的叙事性文字描述场景中人物的外貌、动作、神态。只输出描写，不要输出"他说"或"她想"这类叙述者语言。"""
+        else:
+            # 对话性问题 → 输出角色台词和动作
+            prompt = f"""# 角色扮演继续
+
+## 角色设定
+{chr(10).join(char_infos)}
+
+## 对话历史
+{history_text}
+
+## 用户输入
+{user_input}
+
+请根据角色设定和对话历史继续对话。
+- 优先输出角色台词，格式如：（动作）"台词"
+- 如果用户要求描述场景，也可以用叙事性文字描写人物动作、神态
+- 不要输出"他说"、"她想"等叙述者语言
+- 严格使用角色的语言风格和行为方式"""
+
+        return prompt
 
     def _parse_extraction_response(self, response: str, original_input: str) -> list:
         """解析LLM响应"""
