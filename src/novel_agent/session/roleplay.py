@@ -57,9 +57,10 @@ class RoleplayExtractor(ContentExtractor):
 
         流程：
         1. 确定选中角色
-        2. 构建角色信息（只选中角色 + 全量分支记忆）
-        3. 构建对话历史（只含最近 N 条）
-        4. 构建 prompt 并调用 LLM
+        2. 按需检索相关记忆（关键词匹配，不是全量）
+        3. 构建角色信息（只传角色名 + 说话方式 + 相关记忆，不传完整角色卡）
+        4. 构建对话历史
+        5. 调用 LLM
         """
         # 获取选中角色
         selected = context.selected_character or self.selected_character
@@ -71,13 +72,18 @@ class RoleplayExtractor(ContentExtractor):
                 context_update={},
             )
 
-        # 1. 构建角色信息（只选中角色）
-        char_info = self._build_char_info(selected)
+        # 1. 按需检索相关记忆（关键词匹配）
+        retrieved_memories = self._retrieve_relevant_memories(
+            user_input, session_history, selected
+        )
 
-        # 2. 构建对话历史（只含最近 N 条）
+        # 2. 构建角色信息（不传完整角色卡）
+        char_info = self._build_char_info(selected, retrieved_memories)
+
+        # 3. 构建对话历史（只含最近 N 条）
         history_text = self._build_history_text(session_history, selected)
 
-        # 3. 构建 prompt
+        # 4. 构建 prompt
         prompt = self._build_prompt(user_input, char_info, history_text)
 
         # 4. 调用 LLM
@@ -94,39 +100,150 @@ class RoleplayExtractor(ContentExtractor):
             context_update={},
         )
 
-    def _build_char_info(self, char_name: str) -> str:
-        """构建选中角色的信息（只选中的角色 + 全量分支记忆）"""
+    def _retrieve_relevant_memories(
+        self, user_input: str, session_history: list[dict], char_name: str
+    ) -> str:
+        """
+        用关键词匹配从分支记忆文件中检索相关记忆
+
+        参考 SillyTavern Vector Storage 的按需检索理念，
+        用简单的关键词匹配替代 embedding 语义搜索。
+
+        流程：
+        1. 从用户输入 + 最近对话中提取关键词（中文2-4字词 + 英文单词）
+        2. 读取分支记忆文件
+        3. 用关键词匹配，返回相关记忆块
+        """
+        import re
+
+        # 1. 提取关键词
+        # 合并用户输入和最近对话
+        recent_texts = [user_input]
+        for msg in session_history[-6:]:
+            recent_texts.append(msg.get("content", ""))
+
+        combined_text = " ".join(recent_texts)
+
+        # 提取中文关键词：2-4字词（通过滑动窗口）
+        # 停用词
+        stop_words = {
+            "的", "了", "是", "在", "我", "你", "他", "她", "它", "们",
+            "和", "与", "或", "这", "那", "个", "一", "有", "没有",
+            "什么", "怎么", "如何", "为什么", "吗", "呢", "吧", "啊",
+            "哦", "嗯", "好", "对", "来", "去", "做", "给", "带",
+            "愿意", "喜欢", "可以", "会", "能", "想", "要", "说",
+            "看", "走", "到", "过", "把", "被", "从", "向", "对",
+            "跟", "为", "但", "却", "而", "且", "或者", "还是",
+            "真的", "真的", "不是", "就是", "还是", "已经",
+        }
+        
+        keywords = set()
+        
+        # 中文：滑动窗口提取2-4字词
+        chinese_text = re.sub(r'[a-zA-Z0-9\s]', '', combined_text)
+        for length in [2, 3, 4]:
+            for i in range(len(chinese_text) - length + 1):
+                word = chinese_text[i:i+length]
+                if word not in stop_words:
+                    keywords.add(word)
+        
+        # 英文单词
+        english_words = re.findall(r'[a-zA-Z]{3,}', combined_text)
+        keywords.update(w.lower() for w in english_words)
+        
+        # 过滤太短的关键词
+        keywords = [k for k in keywords if len(k) >= 2]
+        
+        if not keywords:
+            return ""
+
+        # 2. 读取分支记忆文件
+        branch_file = Path(self.book.path) / "dialogue_branches" / f"{char_name}_branch.md"
+        if not branch_file.exists():
+            return ""
+
+        with open(branch_file, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        if not content.strip():
+            return ""
+
+        # 3. 解析记忆块
+        memory_blocks = []
+        current_block = []
+        in_memory = False
+
+        for line in content.split("\n"):
+            if "<memory>" in line:
+                in_memory = True
+                current_block = []
+            elif "</memory>" in line and in_memory:
+                in_memory = False
+                if current_block:
+                    memory_blocks.append("\n".join(current_block))
+            elif in_memory:
+                current_block.append(line)
+
+        if not memory_blocks:
+            return ""
+
+        # 4. 关键词匹配
+        scored_blocks = []
+        for block in memory_blocks:
+            match_count = 0
+            block_lower = block.lower()
+            
+            for kw in keywords:
+                if kw.lower() in block_lower:
+                    match_count += 1
+
+            if match_count > 0:
+                topic_match = re.search(r"- \[([^\]]+)\]", block)
+                topic = topic_match.group(1) if topic_match else block[:50]
+                scored_blocks.append({
+                    "block": block,
+                    "match_count": match_count,
+                    "topic": topic,
+                })
+
+        if not scored_blocks:
+            return ""
+
+        # 按匹配数排序，取前 3 个
+        scored_blocks.sort(key=lambda x: x["match_count"], reverse=True)
+        top_blocks = scored_blocks[:3]
+
+        # 构建检索结果
+        result_lines = ["## 相关记忆"]
+        for sb in top_blocks:
+            result_lines.append(f"\n{sb['block']}")
+
+        return "\n".join(result_lines)
+
+    def _build_char_info(self, char_name: str, retrieved_memories: str = "") -> str:
+        """
+        构建角色信息
+
+        注意：对话时不传完整角色卡！
+        只在压缩/提取时传角色卡作为边界。
+        对话时只传相关记忆 + 角色名称。
+        """
         cc = self.book.get_character(char_name)
         if not cc:
             return f"【{char_name}】角色信息未找到"
 
         info_parts = []
 
-        # 基本信息
-        info_parts.append(f"【{cc.name}】{cc.role}。{cc.personality}")
+        # 对话时只传角色名，完整角色卡在压缩时传
+        info_parts.append(f"【角色名】：{cc.name}")
 
-        # 外貌
-        if cc.appearance:
-            info_parts.append(f"外貌：{cc.appearance}")
-
-        # 背景
-        if cc.background:
-            info_parts.append(f"背景：{cc.background}")
-
-        # 说话方式
+        # 说话方式（必要的语言特征）
         if cc.speech_style:
-            info_parts.append(f"说话方式：{cc.speech_style}")
+            info_parts.append(f"【说话方式】：{cc.speech_style}")
 
-        # 词汇和句式
-        if cc.vocabulary:
-            info_parts.append(f"常用词汇：{cc.vocabulary}")
-        if cc.sentence_patterns:
-            info_parts.append(f"常用句式：{cc.sentence_patterns}")
-
-        # 注入全量分支记忆（LLM 自己判断哪些相关，不做向量检索）
-        memories = self.branch_manager.get_all_memories(char_name)
-        if memories:
-            info_parts.append(f"\n## 对话记忆\n{memories}")
+        # 注入检索到的相关记忆（不是全量）
+        if retrieved_memories:
+            info_parts.append(f"\n{retrieved_memories}")
 
         return "\n".join(info_parts)
 
@@ -276,32 +393,59 @@ class RoleplayExtractor(ContentExtractor):
 说话方式：{cc.speech_style or '无特殊要求'}
 ===== 角色卡结束 ====="""
 
-        # 压缩提取提示词
-        extract_prompt = f"""# 角色记忆压缩任务
+        # 压缩提取提示词（参考 SillyTavern CharMemory 5 部分结构）
+        extract_prompt = f"""# 角色记忆提取任务
 
 ## 任务
 
 从对话历史中提取角色 **{char_name}** 的重要事件，与已有记忆对比后，输出需要更新的记忆。
 
-## 核心原则
-
-1. **Mem0 规则：只从用户消息中提取** — 角色说的话是"反应"，用户说的话才是"事件"
-2. **重要性评分** — 情感越强烈的事件越重要
-3. **去重** — 与已有记忆重复的不重复提取
-
-## 重要性等级
-
-| 等级 | 描述 | 示例 |
-|------|------|------|
-| emotion_high | 强烈的情感体验，会长期记住 | 告白、离别、冲突、被感动、被刺痛 |
-| emotion_medium | 关系变化、重要的承诺或决定 | 答应做某事、关系变亲近、收到礼物 |
-| emotion_low | 一般事件，可记可不记 | 日常寒暄、天气讨论 |
-
 ---
+
+## 1. 边界上下文
 
 {char_card_context}
 
+---
+
+## 2. 已有记忆（对比参考，不要重复）
+
 {memory_context}
+
+---
+
+## 3. 提取规则
+
+1. **Topic Tag** 作为第一行：`[角色名, 他人 — 简短描述]`
+2. 每块最多 **5 条 bullet**（不含 topic tag）
+3. 第三人称、过去时、角色的视角
+4. 只提取"发生了什么"，不提取"讨论了什么"
+5. 情感越强烈的事件越重要（emotion_high > emotion_medium > emotion_low）
+6. 只从**用户消息**中提取事件（角色说的是"反应"，用户说的才是"事件"）
+
+---
+
+## 4. WHAT TO EXTRACT（提取什么）
+
+- 关系变化（新的连接、疏远、冲突）
+- 重要事件及结果
+- 情感转折点
+- 角色做出的承诺或决定
+- 具体的物品赠送或接收
+- 角色主动提起的过往
+
+**检验标准**：这个角色会在数周或数月后主动提起这件事吗？
+
+---
+
+## 5. DO NOT EXTRACT（不要提取）
+
+- 角色卡已有的特征（card-trait leakage）
+- 元叙述（"她告诉他关于 X"——应该直接写 X 的事实）
+- 按部就班的场景描述（房间、天气、穿着）
+- 临时身体状态
+- 对话语录（应该提炼成事实，而不是抄录）
+- 日常寒暄、可有可无的闲聊
 
 ---
 
@@ -313,53 +457,55 @@ class RoleplayExtractor(ContentExtractor):
 
 ## 输出格式
 
-对每条新记忆，输出：
+对每条新记忆或更新，输出：
 
 **[操作类型]** **[重要性等级]**
 - [角色, 他人 — 简短描述]
-  叙事性描述（过去时、第三人称，已发生的事实）
+  叙事性描述（过去时、第三人称）
 
-**[操作类型]** 为以下之一：
+**操作类型**：
 - **ADD**：新事件，追加到记忆中
-- **UPDATE**：对已有记忆的补充（如角色之前收到礼物，现在送出回礼）
-- **NO_CHANGE**：没有新增或更新
+- **UPDATE**：对已有记忆的补充
+- **NO_CHANGE**：没有变化
+
+**重要性等级**：
+- **emotion_high**：强烈情感体验，会长期记住（告白、离别、冲突、被感动）
+- **emotion_medium**：关系变化、重要承诺或决定
+- **emotion_low**：一般事件
 
 **注意**：
-- UPDATE 时，在"简短描述"行标注 `[UPDATE: 已有记忆的描述]`
-- 如果只是重复已有记忆的内容，输出 NO_CHANGE
+- UPDATE 时，在 topic tag 标注 `[UPDATE: 原记忆描述]`
 - 最多输出 5 条（优先 emotion_high）
-- 如果没有值得记住的事件，输出：NO_MEMORY
+- 没有值得记住的事件，输出：NO_MEMORY
 
 ---
 
 ## 示例
 
-### 场景：萨阿黛和明远在白桦林聊天，然后收到他送的礼物
-
 **已有记忆**：
+<memory>
 - [萨阿黛, 明远 — 收到雪莲书签]
   明远在雪天校门口递给萨阿黛新诗集的样章。
+</memory>
 
 **对话历史**：
 【用户】：明远送给我一个新做的雪莲书签，我很喜欢
 【萨阿黛】：是吗？他用什么做的？
-【用户】：用晒干的雪莲花茎，他说是从高山采的
+【用户】：用晒干的花茎，他说是从高山采的
 【萨阿黛】：这真的很用心，我要回赠他点什么
-【用户】：你打算送什么？
-【萨阿黛】：我想用花茎做个书签送给他
 
 **输出**：
 **[ADD]** **[emotion_medium]**
-- [萨阿黛, 明远 — 收到他送的雪莲书签]
-  明远用晒干的雪莲花茎制作了书签送给萨阿黛，花是从高山上采的。
+- [萨阿黛, 明远 — 收到雪莲书签]
+  明远用晒干的花茎制作了书签送给萨阿黛，花是从高山上采的。
 
 **[ADD]** **[emotion_medium]**
-- [萨阿黛, 明远 — 决定回赠书签]
+- [萨阿黛, 明远 — 决定回赠]
   萨阿黛决定用花茎制作书签作为回礼。
 
 ---
 
-如果对话中没有值得长期记住的事件，输出：
+如果没有值得长期记住的事件，输出：
 NO_MEMORY
 
 只输出记忆内容，不要加任何解释。"""
