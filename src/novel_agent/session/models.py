@@ -118,6 +118,9 @@ class SessionContext:
     target_type: str = ""  # "character" | "event" | ""
     target_id: str = ""    # 当前操作的target ID
 
+    # 当前选中角色（ROLEPLAY 模式使用）
+    selected_character: str = ""
+
     # 当前会话已收集的信息（用于指代消解）
     referenced_names: list[str] = field(default_factory=list)
 
@@ -160,6 +163,7 @@ class SessionContext:
             "mode": self.mode.value,
             "target_type": self.target_type,
             "target_id": self.target_id,
+            "selected_character": self.selected_character,
             "referenced_names": self.referenced_names,
             "pending_items": [i.to_dict() for i in self.pending_items],
             "recent_characters": self.recent_characters,
@@ -171,6 +175,7 @@ class SessionContext:
         ctx.mode = SessionMode(data.get("mode", "enrich"))
         ctx.target_type = data.get("target_type", "")
         ctx.target_id = data.get("target_id", "")
+        ctx.selected_character = data.get("selected_character", "")
         ctx.referenced_names = data.get("referenced_names", [])
         ctx.pending_items = [ExtractedItem.from_dict(i) for i in data.get("pending_items", [])]
         ctx.recent_characters = data.get("recent_characters", [])

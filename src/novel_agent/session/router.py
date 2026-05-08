@@ -9,6 +9,7 @@ from novel_agent.session.models import Session, SessionContext, SessionMode, Mes
 from novel_agent.session.enricher import ExtractionResult
 from novel_agent.session.enricher import ContentExtractor, EnrichmentExtractor
 from novel_agent.session.branch_manager import BranchManager
+from novel_agent.session.vector_store import VectorStore
 
 
 @dataclass
@@ -38,20 +39,28 @@ class SessionOrchestrator:
         provider: BaseProvider,
         extractor: Optional[ContentExtractor] = None,
         branch_manager: Optional[BranchManager] = None,
+        vector_store: Optional[VectorStore] = None,
     ):
         self.session = session
         self.book = book
         self.provider = provider
         # 同步 session.mode → context.mode
         self.session.context.mode = session.mode
+        # 向量存储
+        self.vector_store = vector_store
         # 分支管理器
-        self.branch_manager = branch_manager or BranchManager(book.path)
+        self.branch_manager = branch_manager or BranchManager(
+            book.path, vector_store=vector_store
+        )
         # 根据 mode 选择提取器
         if extractor:
             self.extractor = extractor
         elif session.mode == SessionMode.ROLEPLAY:
             from novel_agent.session.roleplay import RoleplayExtractor
-            self.extractor = RoleplayExtractor(provider, book, self.branch_manager)
+            self.extractor = RoleplayExtractor(
+                provider, book, self.branch_manager,
+                selected_character=session.context.selected_character
+            )
         else:
             self.extractor = EnrichmentExtractor(provider, book, self.branch_manager)
 
@@ -168,7 +177,16 @@ class SessionOrchestrator:
             "message_count": len(self.session.messages),
             "model": self.session.model,
             "temperature": self.session.temperature,
+            "selected_character": self.session.context.selected_character,
         }
+
+    def set_selected_character(self, char_name: str):
+        """设置当前选中角色（ROLEPLAY 模式使用）"""
+        self.session.context.selected_character = char_name
+        # 如果是 ROLEPLAY 模式，更新 extractor 的 selected_character
+        if hasattr(self.extractor, 'set_selected_character'):
+            self.extractor.set_selected_character(char_name)
+        self.session.save(Path(self.book.path))
 
 
 class SessionManager:
