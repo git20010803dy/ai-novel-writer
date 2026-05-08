@@ -421,7 +421,14 @@ NO_MEMORY
             line = lines[i].strip()
 
             # 检测操作类型和重要性等级
-            action_match = re.match(r"\*\*(ADD|UPDATE|NO_CHANGE)\*\*.*?\*\*(emotion_\w+)\*\*", line, re.IGNORECASE)
+            # 格式: **[ADD]** **[emotion_high]** 或 **[ADD]****[emotion_high]**
+            # 注意：LLM输出用的是方括号 []，如 **[emotion_high]**
+            # 正则中：\*匹配字面*，\[匹配字面[，所以\*\*\[ 匹配 **[  
+            action_match = re.match(
+                r"^\s*\*\*\[(ADD|UPDATE|NO_CHANGE)\]\*\*\s+\*\*\[(emotion_\w+)\]\*\*",
+                line,
+                re.IGNORECASE,
+            )
             if action_match:
                 # 保存之前的块
                 if current_action and current_text:
