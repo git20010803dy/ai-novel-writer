@@ -58,7 +58,12 @@ class CharacterCard:
     
     # 核心特质
     core_traits: list[CoreTrait] = field(default_factory=list)
-    
+
+    # 新三要素扩展字段（soul层）
+    habits: str = ""       # 行为习惯
+    mannerisms: str = ""   # 小动作/无意识习惯
+    interests: str = ""     # 兴趣爱好
+
     @classmethod
     def from_yaml(cls, path: Path) -> "CharacterCard":
         """从 YAML 文件加载"""
@@ -97,7 +102,7 @@ class CharacterCard:
                 trait=trait.get("trait", ""),
                 example=trait.get("example", ""),
             ))
-        
+
         return cls(
             name=data.get("name", ""),
             role=data.get("role", ""),
@@ -113,6 +118,10 @@ class CharacterCard:
             relationships=relationships,
             state=state,
             core_traits=core_traits,
+            # 新三要素字段（兼容旧格式）
+            habits=data.get("habits", ""),
+            mannerisms=data.get("mannerisms", ""),
+            interests=data.get("interests", ""),
         )
     
     def to_dict(self) -> dict:
@@ -152,6 +161,10 @@ class CharacterCard:
                 {"trait": t.trait, "example": t.example}
                 for t in self.core_traits
             ],
+            # 新三要素字段
+            "habits": self.habits,
+            "mannerisms": self.mannerisms,
+            "interests": self.interests,
         }
 
 

@@ -49,11 +49,35 @@ class EnrichmentExtractor(ContentExtractor):
     - 支持创建和更新操作
     """
 
-    def __init__(self, provider: BaseProvider, book: "Book" = None, branch_manager = None):
+    def __init__(
+        self,
+        provider: BaseProvider,
+        book: "Book" = None,
+        branch_manager = None,
+        config: dict = None,
+    ):
         self.provider = provider
         self.book = book
         self.prompt_manager = PromptManager.get_instance()
         self.branch_manager = branch_manager  # 分支管理器（可选）
+
+        # 可配置参数（从外部传入，避免写死）
+        cfg = config or {}
+        # 提取相关
+        self.extract_temperature = cfg.get("extract_temperature", 0.3)
+        self.extract_max_tokens = cfg.get("extract_max_tokens", 4000)
+        self.history_lines = cfg.get("history_lines", 3)  # 构建提示词时用最近几轮
+        # 角色扮演相关
+        self.roleplay_temperature = cfg.get("roleplay_temperature", 0.8)
+        # 第二轮提取相关
+        self.refine_temperature = cfg.get("refine_temperature", 0.3)
+        self.refine_max_tokens = cfg.get("refine_max_tokens", 600)
+        # 事件/地点提取相关
+        self.event_temperature = cfg.get("event_temperature", 0.3)
+        self.event_max_tokens = cfg.get("event_max_tokens", 500)
+        self.location_max_tokens = cfg.get("location_max_tokens", 500)
+        # 新角色卡格式：legacy(单yaml) / new(三文件soul+memory+relationships)
+        self.character_card_format = cfg.get("character_card_format", "new")
 
     def extract(self, user_input: str, context: "SessionContext", session_history: list[dict]) -> ExtractionResult:
         """从用户输入中提取设定信息"""
@@ -65,7 +89,7 @@ class EnrichmentExtractor(ContentExtractor):
                 ChatMessage(role="system", content=self._get_system_prompt()),
                 ChatMessage(role="user", content=prompt),
             ]
-            response = self.provider.chat(messages, temperature=0.8)
+            response = self.provider.chat(messages, temperature=self.roleplay_temperature)
             return ExtractionResult(
                 items=[],
                 response=response.content,
@@ -81,7 +105,11 @@ class EnrichmentExtractor(ContentExtractor):
             ChatMessage(role="user", content=prompt),
         ]
 
-        response = self.provider.chat(messages, temperature=0.3, max_tokens=4000)
+        response = self.provider.chat(
+            messages,
+            temperature=self.extract_temperature,
+            max_tokens=self.extract_max_tokens,
+        )
 
         # 解析响应
         items = self._parse_extraction_response(response.content, user_input)
@@ -114,20 +142,35 @@ class EnrichmentExtractor(ContentExtractor):
         return False
 
     def _get_system_prompt(self) -> str:
-        """获取系统提示"""
+        """获取系统提示（新三要素结构：soul/memory/relationships）"""
         return """你是文本解析器。从用户输入提取角色与世界信息，只输出JSON，不解释。
+
+角色信息按以下三要素结构输出：
+- soul（人格核心）：personality、speech_style、core_traits、appearance、habits、mannerisms、interests
+- memory（动态记忆）：background、state（location/mood/goal/recent_events）、age、gender
+- relationships（关系）：relationships 数组
 
 格式：
 {
   "characters": [{
-    "name": null, "role": null, "age": null, "gender": null, "personality": null,
-    "appearance": {"face_shape": null, "facial_features": null, "skin_tone": null, "body_type": null, "signature_details": []},
-    "background": null,
-    "speech_style": {"accent": null, "overall_style": null, "tone": null},
-    "vocabulary": [], "sentence_patterns": [], "dialogue_examples": [],
-    "relationships": [{"target": null, "type": null, "status": null, "history": null}],
-    "state": {"location": null, "mood": null, "goal": null, "recent_events": []},
-    "core_traits": [{"trait": null, "example": null}]
+    "name": null,
+    "role": null,
+    "soul": {
+      "personality": null,
+      "speech_style": {"accent": null, "overall_style": null, "tone": null},
+      "core_traits": [{"trait": null, "example": null}],
+      "appearance": null,
+      "habits": null,
+      "mannerisms": null,
+      "interests": null
+    },
+    "memory": {
+      "background": null,
+      "age": null,
+      "gender": null,
+      "state": {"location": null, "mood": null, "goal": null, "recent_events": []}
+    },
+    "relationships": [{"target": null, "type": null, "status": null, "history": null}]
   }],
   "world": {
     "locations": [{"id": null, "name": null, "description": {"environment": null, "atmosphere": null, "features": null}, "characters_present": []}],
@@ -160,13 +203,13 @@ class EnrichmentExtractor(ContentExtractor):
             prompt_parts.append(f"\n# 已有角色\n" + "\n".join(existing_chars))
 
         if context.recent_characters:
-            names = [c["name"] for c in context.recent_characters[-3:]]
+            names = [c["name"] for c in context.recent_characters[-self.history_lines:]]
             prompt_parts.append(f"\n# 最近提及的角色\n{', '.join(names)}")
 
-        # 添加会话历史（最近3轮）
+        # 添加会话历史（最近N轮）
         if session_history:
             prompt_parts.append("\n# 最近对话")
-            for msg in session_history[-3:]:
+            for msg in session_history[-self.history_lines:]:
                 role = "用户" if msg["role"] == "user" else "助手"
                 prompt_parts.append(f"- {role}: {msg['content'][:200]}")
 
@@ -192,7 +235,7 @@ class EnrichmentExtractor(ContentExtractor):
         # 构建对话历史
         history_lines = []
         if session_history:
-            for msg in session_history[-6:]:  # 最近6轮
+            for msg in session_history[-self.history_lines:]:  # 最近N轮
                 role = "用户" if msg["role"] == "user" else "助手"
                 history_lines.append(f"{role}：{msg['content'][:300]}")
 
@@ -269,21 +312,28 @@ class EnrichmentExtractor(ContentExtractor):
             item.name = char_data["name"]
             item.status = ItemStatus.CONFIRMED
 
+            # 适配新三要素结构：soul/memory/relationships
+            soul = char_data.get("soul", {}) or {}
+            memory = char_data.get("memory", {}) or {}
+
             # 把完整结构化数据存到 item.data
             item.data = {
                 "role": char_data.get("role"),
-                "age": char_data.get("age"),
-                "gender": char_data.get("gender"),
-                "personality": char_data.get("personality"),
-                "appearance": char_data.get("appearance"),
-                "background": char_data.get("background"),
-                "speech_style": char_data.get("speech_style"),
-                "vocabulary": char_data.get("vocabulary", []),
-                "sentence_patterns": char_data.get("sentence_patterns", []),
-                "dialogue_examples": char_data.get("dialogue_examples", []),
+                # soul
+                "personality": soul.get("personality"),
+                "speech_style": soul.get("speech_style"),
+                "core_traits": soul.get("core_traits", []),
+                "appearance": soul.get("appearance"),
+                "habits": soul.get("habits"),
+                "mannerisms": soul.get("mannerisms"),
+                "interests": soul.get("interests"),
+                # memory
+                "background": memory.get("background"),
+                "age": memory.get("age"),
+                "gender": memory.get("gender"),
+                "state": memory.get("state"),
+                # relationships
                 "relationships": char_data.get("relationships", []),
-                "state": char_data.get("state"),
-                "core_traits": char_data.get("core_traits", []),
             }
 
             items.append(item)
@@ -406,6 +456,10 @@ class EnrichmentExtractor(ContentExtractor):
         if self.book is None:
             return False
 
+        # 同步角色卡格式
+        if self.character_card_format == "new":
+            self.book.set_character_card_format("new")
+
         # 第一轮输出的结构化数据
         char_data = item.data
 
@@ -490,8 +544,9 @@ class EnrichmentExtractor(ContentExtractor):
             val = data.get(field)
             if val and str(val).strip():
                 current = getattr(char, field, '') or ''
-                if not current or len(str(val)) > len(current):
-                    setattr(char, field, val)
+                val_str = str(val)
+                if not current or len(val_str) > len(current):
+                    setattr(char, field, val_str)
 
         # appearance 是 dict 或 string
         appearance = data.get('appearance', {})
@@ -611,6 +666,14 @@ class EnrichmentExtractor(ContentExtractor):
                 else:
                     char.core_traits.append(CoreTrait(trait=str(trait_name), example=str(example) if example else ''))
 
+        # habits / mannerisms / interests（新三要素 soul 层扩展）
+        for field in ['habits', 'mannerisms', 'interests']:
+            val = data.get(field)
+            if val and str(val).strip():
+                current = getattr(char, field, '') or ''
+                if not current or len(str(val)) > len(current):
+                    setattr(char, field, str(val))
+
     def _extract_character_fields(
         self,
         name: str,
@@ -688,8 +751,8 @@ class EnrichmentExtractor(ContentExtractor):
         try:
             response = self.provider.chat(
                 [ChatMessage(role="user", content=prompt)],
-                temperature=0.3,
-                max_tokens=600,
+                temperature=self.refine_temperature,
+                max_tokens=self.refine_max_tokens,
             )
             import json
             content = response.content.strip()
@@ -783,8 +846,8 @@ class EnrichmentExtractor(ContentExtractor):
         try:
             response = self.provider.chat(
                 [ChatMessage(role="user", content=prompt)],
-                temperature=0.3,
-                max_tokens=500,
+                temperature=self.event_temperature,
+                max_tokens=self.event_max_tokens,
             )
             import json
             content = response.content.strip()
@@ -821,8 +884,8 @@ class EnrichmentExtractor(ContentExtractor):
         try:
             response = self.provider.chat(
                 [ChatMessage(role="user", content=prompt)],
-                temperature=0.3,
-                max_tokens=500,
+                temperature=self.event_temperature,
+                max_tokens=self.location_max_tokens,
             )
             import json
             content = response.content.strip()

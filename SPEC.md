@@ -144,68 +144,99 @@ novel-agent provider use myprovider
 novel-agent provider remove myprovider
 ```
 
-### 4.2 角色卡格式（参考 SillyTavern + 改造）
+### 4.2 新格式角色卡（目录形式）
 
-**文件格式：** YAML
+**结构：** 每个角色一个目录，包含三个核心文件：
+- `soul.yaml` — 角色灵魂设定（人格、性格、语言风格）
+- `memory.md` — 角色记忆文件（动态累积）
+- `relationships/` — 关系目录，里面是 `【其他角色名】.yaml` 文件
 
-```yaml
-# 角色卡: character.yaml
-name: "角色名称"
-role: "主角/配角/反派/路人"  # 角色定位
+**判断标准（API 过滤用）：** 必须同时存在 `soul.yaml` + `memory.md` + `relationships/` 目录，才算符合新格式。
 
-# 基础设定
-base:
-  age: 25
-  gender: "男/女/其他"
-  appearance: "外貌描述（100字内）"
-  personality: |
-    性格特点详细描述
-    - 性格维度1
-    - 性格维度2
-  background: |
-    背景故事
-    过去的经历如何塑造了现在的他/她
-
-# 语言风格
-speech:
-  style: "正式/随意/文艺/口语"  # 整体语气
-  vocabulary: "文学性强/通俗易懂/专业术语多"
-  sentence_patterns: |
-    常用的句式特点
-    例如：喜欢用XXX从句
-  dialogue_examples: |
-    - "对话示例1"
-    - "对话示例2"
-
-# 角色关系（动态更新）
-relationships:
-  - target: "其他角色名"
-    type: "朋友/恋人/敌人/家人"
-    status: "陌生/认识/熟悉/亲密/疏远"
-    history: "关系发展历史"
-
-# 当前状态（每次写作后更新）
-state:
-  location: "当前位置"
-  mood: "当前情绪"
-  goal: "当前目标"
-  recent_events: ["近期事件1", "近期事件2"]
-
-# 核心特征（用于记忆提取）
-core_traits:
-  - trait: "核心特质1"
-    example: "在XX情况下会XX表现"
-  - trait: "核心特质2"
-    example: "在YY情况下会YY表现"
-
-# 特殊能力/设定（玄幻/奇幻/科幻用）
-abilities:
-  - name: "能力名称"
-    description: "能力描述"
-    limitations: "能力限制"
+```
+characters/
+├── 萨阿黛/              # 角色目录（新格式）
+│   ├── soul.yaml        # 角色灵魂设定
+│   ├── memory.md        # 角色记忆
+│   └── relationships/   # 关系目录
+│       ├── 叶尔克.yaml  # 与其他角色的关系
+│       └── 明远.yaml
+├── 萨阿黛.yaml          # 旧格式（单个YAML，已废弃）
+└── ...
 ```
 
-### 4.3 角色记忆系统
+#### soul.yaml — 角色灵魂
+
+```yaml
+# soul.yaml
+name: 萨阿黛
+role: 主角
+age: 28
+gender: 女
+
+personality: |
+  性格内向但内心坚定，重情重义。
+  面对弱者有同情心，面对强者不卑不亢。
+
+appearance: |
+  身高一米六五，面容清秀，眉宇间有一股英气。
+  身穿素色长裙，腰间挂着一枚玉佩。
+
+background: |
+  出身于偏远山村，父母早亡。
+  从小被师父收养，学习医术。
+  师父去世后，独自闯荡江湖。
+
+speech_style: |
+  善用短句，言简意赅。
+  情绪激动时偶有长句。
+  习惯用"..."表示沉默。
+
+core_traits:
+  - trait: 忠诚
+    example: 对朋友赴汤蹈火，绝不背叛
+  - trait: 固执
+    example: 认准的事绝不回头
+```
+
+#### memory.md — 角色记忆
+
+```markdown
+# 萨阿黛-memory.md
+
+<memory id="001" date="2026-05-05" chapter="第3章">
+## 提取的记忆
+
+- 与叶尔克在酒馆第一次相遇，对他的第一印象是"眼神锐利"
+- 叶尔克手腕上有伤疤，来源不明
+- 叶尔克主动搭话，提到"北方的雪已经化了"
+</memory>
+
+<memory id="002" date="2026-05-06" chapter="第4章">
+## 提取的记忆
+
+- 在城门口再次遇到叶尔克，他似乎在躲避什么人
+- 帮助叶尔克甩开了跟踪者
+- 叶尔克透露自己的真名是"耶尔凯"
+</memory>
+```
+
+#### relationships/【角色名】.yaml — 角色关系
+
+```yaml
+# relationships/叶尔克.yaml
+character: 叶尔克
+relationship_type: 友人
+strength: 40
+history: |
+  在酒馆偶然相识，当时他在躲避什么人。
+  帮助他甩开跟踪者后，他透露了真名。
+notes: ""
+```
+
+### 4.3 旧格式（已废弃）
+
+旧格式是单个 `角色名.yaml` 文件，包含所有信息（soul、memory、relationships 混在一起）。**不再支持**，API 会自动过滤。
 
 **参考：** CharMemory (SillyTavern 扩展) 的提取 + 存储分离架构
 

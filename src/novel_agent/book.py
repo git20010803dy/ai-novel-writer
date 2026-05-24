@@ -61,6 +61,8 @@ class Book:
         # 运行时（不保存）
         self._provider: Optional[BaseProvider] = None
         self._engine: Optional[PlotEngine] = None
+        # 角色卡格式：legacy(单yaml) / new(三文件soul+memory+relationships)
+        self._character_card_format: str = "legacy"
     
     @classmethod
     def create(
@@ -99,12 +101,28 @@ class Book:
         # 加载元信息
         book.meta = data.get("meta", {})
         
-        # 加载角色
+        # 加载角色（兼容旧格式和新格式，自动迁移）
         characters_dir = path / "characters"
         if characters_dir.exists():
+            migrated = False
             for char_file in characters_dir.glob("*.yaml"):
+                # 旧格式：characters/{name}.yaml
                 char = CharacterCard.from_yaml(char_file)
                 book.add_character(char)
+                migrated = True
+            # 新格式：characters/{name}/soul.yaml
+            for char_dir in characters_dir.iterdir():
+                if char_dir.is_dir():
+                    soul_file = char_dir / "soul.yaml"
+                    if soul_file.exists():
+                        from novel_agent.memory.character_converter import load_character_from_new_format
+                        char = load_character_from_new_format(char_dir)
+                        if char:
+                            book.add_character(char)
+                            migrated = True
+            # 如果有新格式目录，切换为新格式
+            if migrated:
+                book._character_card_format = 'new'
         
         # 加载世界
         world_file = path / "world.yaml"
@@ -143,8 +161,17 @@ class Book:
         if self.characters:
             chars_dir = save_path / "characters"
             chars_dir.mkdir(exist_ok=True)
-            for char in self.characters.values():
-                char.to_yaml(chars_dir / f"{char.name}.yaml")
+
+            # 新格式：characters/{name}/soul.yaml + memory.yaml + relationships/
+            if getattr(self, '_character_card_format', 'legacy') == 'new':
+                from novel_agent.memory.character_converter import convert_character_to_new_format
+                for char in self.characters.values():
+                    char_dir = chars_dir / char.name
+                    convert_character_to_new_format(char, char_dir)
+            else:
+                # 旧格式：characters/{name}.yaml
+                for char in self.characters.values():
+                    char.to_yaml(chars_dir / f"{char.name}.yaml")
 
         # 保存世界
         if self.world:
@@ -317,3 +344,13 @@ class Book:
             raise ValueError(f"Version {version_number} not found in chapter {chapter_id}")
         
         return content
+
+    def set_character_card_format(self, fmt: str = "new"):
+        """切换角色卡格式
+
+        Args:
+            fmt: "legacy"（单yaml）或 "new"（三文件soul+memory+relationships）
+        """
+        if fmt not in ("legacy", "new"):
+            raise ValueError(f"Unknown format: {fmt}")
+        self._character_card_format = fmt

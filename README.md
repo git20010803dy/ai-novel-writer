@@ -82,20 +82,23 @@ novel-agent logs stats                 # 统计 Token 消耗
 ```
 my-novel/
 ├── config.yaml           # 项目配置（Provider 设置）
-├── characters/           # 角色卡目录
-│   └── 张三.yaml
+├── characters/           # 角色卡目录（新格式：目录形式）
+│   └── 萨阿黛/           # 角色目录
+│       ├── soul.yaml     # 角色灵魂设定
+│       ├── memory.md     # 角色记忆
+│       └── relationships/ # 关系目录
+│           ├── 叶尔克.yaml
+│           └── 明远.yaml
 ├── chapters/             # 章节目录
 │   ├── 第1章/
 │   │   ├── meta.yaml     # 章节元数据
 │   │   └── content.md    # 章节正文
 │   └── ...
-├── memories/             # 角色记忆目录
-│   └── 张三-memories.md
-├── world/                # 剧情世界（可选）
-│   └── plot-world.yaml
-└── narrative/            # 剧情记录（自动生成）
-    └── story.md
+└── world/                # 世界设定（可选）
+    └── world-state.yaml
 ```
+
+> 注意：旧格式的单个 `角色名.yaml` 文件已废弃，API 会自动过滤。
 
 ## 架构
 
